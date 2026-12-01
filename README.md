@@ -1,7 +1,5 @@
-====================================================================
-   STRATOS 0.1 "CODENAME RIGA" - GOLDEN MASTER RELEASE
-   Copyright (C) 2026-2027 Neosoft Inc.
-====================================================================
+STRATOS 0.1 "CODENAME RIGA" - GOLDEN MASTER RELEASE
+Copyright (C) 2026-2027 Neosoft Inc.
 
 NOTE: THIS IS A PRE-RELEASE VERSION OF STRATOS!
 NOTE NOTE: DO NOT USE QEMU WITH AUDIO DRIVERS! THIS WILL CAUSE THE EMULATOR TO FREEZE!
