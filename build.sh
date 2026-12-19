@@ -30,9 +30,10 @@ HDD_PART_BASE=2048
 HDD_RESERVED=4096
 HDD_KERNEL_MAX_SEC=8192
 HDD_KERNEL_MAX_BYTES=$((HDD_KERNEL_MAX_SEC * 512))
-HDD_SIZE_MB=64
+HDD_SIZE_MB=68
 HDD_TOTAL_SEC=$((HDD_SIZE_MB * 2048))
-HDD_PART_SEC=$((HDD_TOTAL_SEC - HDD_PART_BASE))
+# Subtract 8192 sectors (4MB) from the FAT32 partition to reserve it for Raw Swap
+HDD_PART_SEC=$((HDD_TOTAL_SEC - HDD_PART_BASE - 8192)) 
 HDD_PART_OFFSET=$((HDD_PART_BASE * 512))
 
 mkdir -p "$BUILD/boot" "$BUILD/boot/cdrom" "$BUILD/kernel"
@@ -86,9 +87,13 @@ $CC $CFLAGS -c kernel/core/task.c -o "$BUILD/kernel/task.o"
 $CC $CFLAGS -c kernel/core/kitty.c -o "$BUILD/kernel/kitty.o"
 $CC $CFLAGS -c kernel/lib/string.c -o "$BUILD/kernel/string.o"
 $CC $CFLAGS -c kernel/fs/fat32.c -o "$BUILD/kernel/fat32.o"
+$CC $CFLAGS -c kernel/fs/iso9660.c -o "$BUILD/kernel/iso9660.o"
+$CC $CFLAGS -c kernel/fs/vfs.c -o "$BUILD/kernel/vfs.o"
 $CC $CFLAGS -c kernel/fs/pen.c -o "$BUILD/kernel/pen.o"
 $CC $CFLAGS -c kernel/mm/pmm.c -o "$BUILD/kernel/pmm.o"
+$CC $CFLAGS -c kernel/mm/vmm.c -o "$BUILD/kernel/vmm.o"
 $CC $CFLAGS -c kernel/mm/paging.c -o "$BUILD/kernel/paging.o"
+$CC $CFLAGS -c kernel/mm/swap.c -o "$BUILD/kernel/swap.o"
 $CC $CFLAGS -c kernel/mm/heap.c -o "$BUILD/kernel/heap.o"
 $CC $CFLAGS -c kernel/mm/memory.c -o "$BUILD/kernel/memory.o"
 $CC $CFLAGS -c kernel/core/isr.c -o "$BUILD/kernel/isr.o"
@@ -100,6 +105,8 @@ $CC $CFLAGS -c kernel/core/shell.c -o "$BUILD/kernel/shell.o"
 $CC $CFLAGS -c kernel/core/term.c -o "$BUILD/kernel/term.o"
 $CC $CFLAGS -c kernel/core/dr_no.c -o "$BUILD/kernel/dr_no.o"
 $CC $CFLAGS -c kernel/core/exec.c -o "$BUILD/kernel/exec.o"
+$CC $CFLAGS -c kernel/core/event_bus.c -o "$BUILD/kernel/event_bus.o"
+$CC $CFLAGS -c kernel/core/run_mru.c -o "$BUILD/kernel/run_mru.o"
 $CC $CFLAGS -c kernel/apps/setup.c -o "$BUILD/kernel/setup.o"
 $CC $CFLAGS -c kernel/apps/notepad.c -o "$BUILD/kernel/notepad.o"
 $CC $CFLAGS -c kernel/apps/writepad.c -o "$BUILD/kernel/writepad.o"
@@ -111,6 +118,7 @@ $CC $CFLAGS -c kernel/apps/fontview.c -o "$BUILD/kernel/fontview.o"
 $CC $CFLAGS -c kernel/apps/cpl_colour.c -o "$BUILD/kernel/cpl_colour.o"
 $CC $CFLAGS -c kernel/apps/cpl_sounds.c -o "$BUILD/kernel/cpl_sounds.o"
 $CC $CFLAGS -c kernel/apps/cpl_display.c -o "$BUILD/kernel/cpl_display.o"
+$CC $CFLAGS -c kernel/apps/about.c -o "$BUILD/kernel/about.o"
 $CC $CFLAGS -c kernel/apps/volmixer.c -o "$BUILD/kernel/volmixer.o"
 $CC $CFLAGS -c kernel/apps/strat3d.c -o "$BUILD/kernel/strat3d.o"
 $CC $CFLAGS -c kernel/apps/mediaplayer.c -o "$BUILD/kernel/mediaplayer.o"
@@ -120,22 +128,30 @@ $CC $CFLAGS -c kernel/apps/minesweeper.c -o "$BUILD/kernel/minesweeper.o"
 $CC $CFLAGS -c kernel/apps/hax.c -o "$BUILD/kernel/hax.o"
 $CC $CFLAGS -c kernel/apps/encyclopedia.c -o "$BUILD/kernel/encyclopedia.o"
 $CC $CFLAGS -c kernel/apps/bezdemo.c -o "$BUILD/kernel/bezdemo.o"
+$CC $CFLAGS -c kernel/apps/calendar.c -o "$BUILD/kernel/calendar.o"
 $CC $CFLAGS -c kernel/apps/sysprops.c -o "$BUILD/kernel/sysprops.o"
 $CC $CFLAGS -c kernel/apps/clock.c -o "$BUILD/kernel/clock.o"
+$CC $CFLAGS -c kernel/apps/find.c -o "$BUILD/kernel/find.o"
 $CC $CFLAGS -c kernel/arch/x86/gdt.c -o "$BUILD/kernel/gdt.o"
 $CC $CFLAGS -c kernel/arch/x86/idt.c -o "$BUILD/kernel/idt.o"
 $CC $CFLAGS -c kernel/arch/x86/tss.c -o "$BUILD/kernel/tss.o"
 $CC $CFLAGS -c kernel/arch/x86/pic.c -o "$BUILD/kernel/pic.o"
 $CC $CFLAGS -c kernel/arch/x86/pit.c -o "$BUILD/kernel/pit.o"
 $CC $CFLAGS -c kernel/drivers/ata.c -o "$BUILD/kernel/ata.o"
+$CC $CFLAGS -c kernel/drivers/atapi.c -o "$BUILD/kernel/atapi.o"
 $CC $CFLAGS -c kernel/drivers/pci.c -o "$BUILD/kernel/pci.o"
 $CC $CFLAGS -c kernel/drivers/keyboard.c -o "$BUILD/kernel/keyboard.o"
 $CC $CFLAGS -c kernel/drivers/mouse.c -o "$BUILD/kernel/mouse.o"
+$CC $CFLAGS -c kernel/drivers/serial.c -o "$BUILD/kernel/serial.o"
 $CC $CFLAGS -c kernel/drivers/sb16.c -o "$BUILD/kernel/sb16.o"
 $CC $CFLAGS -c kernel/drivers/ac97.c -o "$BUILD/kernel/ac97.o"
 $CC $CFLAGS -c kernel/drivers/opl3.c -o "$BUILD/kernel/opl3.o"
 $CC $CFLAGS -c kernel/drivers/opl3_seq.c -o "$BUILD/kernel/opl3_seq.o"
+$CC $CFLAGS -c kernel/hal/audio.c -o "$BUILD/kernel/audio.o"
+$CC $CFLAGS -c kernel/hal/storage.c -o "$BUILD/kernel/storage.o"
+$CC $CFLAGS -c kernel/hal/input.c -o "$BUILD/kernel/input.o"
 $CC $CFLAGS -c kernel/lib/libstrat.c -o "$BUILD/kernel/libstrat.o"
+$CC $CFLAGS -c kernel/lib/png.c -o "$BUILD/kernel/png.o"
 $CC $CFLAGS -c kernel/core/main.c -o "$BUILD/kernel/main.o"
 
 echo "[4/6] Linking kernel..."
@@ -143,6 +159,7 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/entry.o" \
     "$BUILD/kernel/string.o" \
     "$BUILD/kernel/libstrat.o" \
+    "$BUILD/kernel/png.o" \
     "$BUILD/kernel/main.o" \
     "$BUILD/kernel/kitty.o" \
     "$BUILD/kernel/syscall_entry.o" \
@@ -170,9 +187,14 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/kbd_entry.o" \
     "$BUILD/kernel/mouse_entry.o" \
     "$BUILD/kernel/fat32.o" \
+    "$BUILD/kernel/iso9660.o" \
+    "$BUILD/kernel/atapi.o" \
+    "$BUILD/kernel/vfs.o" \
     "$BUILD/kernel/pen.o" \
     "$BUILD/kernel/pmm.o" \
     "$BUILD/kernel/paging.o" \
+    "$BUILD/kernel/swap.o" \
+    "$BUILD/kernel/vmm.o" \
     "$BUILD/kernel/heap.o" \
     "$BUILD/kernel/memory.o" \
     "$BUILD/kernel/isr.o" \
@@ -183,6 +205,8 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/term.o" \
     "$BUILD/kernel/dr_no.o" \
     "$BUILD/kernel/exec.o" \
+    "$BUILD/kernel/event_bus.o" \
+    "$BUILD/kernel/run_mru.o" \
     "$BUILD/kernel/setup.o" \
     "$BUILD/kernel/notepad.o" \
     "$BUILD/kernel/writepad.o" \
@@ -193,6 +217,7 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/fontview.o" \
     "$BUILD/kernel/cpl_colour.o" \
     "$BUILD/kernel/cpl_display.o" \
+    "$BUILD/kernel/about.o" \
     "$BUILD/kernel/volmixer.o" \
     "$BUILD/kernel/strat3d.o" \
     "$BUILD/kernel/cpl_sounds.o" \
@@ -203,8 +228,10 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/hax.o" \
     "$BUILD/kernel/encyclopedia.o" \
     "$BUILD/kernel/bezdemo.o" \
+    "$BUILD/kernel/calendar.o" \
     "$BUILD/kernel/sysprops.o" \
     "$BUILD/kernel/clock.o" \
+    "$BUILD/kernel/find.o" \
     "$BUILD/kernel/gdt.o" \
     "$BUILD/kernel/idt.o" \
     "$BUILD/kernel/pic.o" \
@@ -213,10 +240,14 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/pci.o" \
     "$BUILD/kernel/keyboard.o" \
     "$BUILD/kernel/mouse.o" \
+    "$BUILD/kernel/serial.o" \
     "$BUILD/kernel/sb16.o" \
     "$BUILD/kernel/ac97.o" \
     "$BUILD/kernel/opl3.o" \
     "$BUILD/kernel/opl3_seq.o" \
+    "$BUILD/kernel/audio.o" \
+    "$BUILD/kernel/storage.o" \
+    "$BUILD/kernel/input.o" \
     "$BUILD/kernel/gdt_flush.o" \
     "$BUILD/kernel/isr_stubs.o" \
     "$BUILD/kernel/irq_stubs.o"
