@@ -1,0 +1,27 @@
+NEOSOFT HERITAGE END USER LICENSE AGREEMENT (EULA)
+
+This is a legal agreement between you (the user) and the StratOS 
+Simulated Architectural Team. By booting this kernel, you agree to the 
+following terms:
+
+1. THE LIVING ORGANISM CLAUSE
+StratOS is provided "as is", but with a promise of longevity. 
+Unlike corporate software designed to expire, this codebase is 
+a digital heritage site. You are granted perpetual, royalty-free 
+rights to run, modify, and distribute StratOS, provided you do 
+not strip the "Neosoft" or "Codename Riga" credits from the 
+kernel splash screen.
+
+2. THE DR. NO INDEMNIFICATION
+If you write a rogue pointer, dereference a null, or attempt to 
+execute Ring 3 code before the Syscall ABI is fully implemented, 
+Dr. No will halt your system to protect the silicon. Neosoft is 
+not responsible for lost data caused by ignoring the Crime Scene 
+Telemetry.
+
+3. THE FREDDIE MEMORIAL
+"The show must go on." In the event of a catastrophic kernel panic, 
+users are encouraged to reboot, learn from the hex dump, and try 
+again. 
+
+Enjoy the stratosphere.

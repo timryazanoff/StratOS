@@ -1,0 +1,23 @@
+   # Welcome to StratOS
+   This is the official encyclopedia for **StratOS 0.1-b01**.
+   
+   > Note: The kernel is running in Ring 0 protected mode.
+   
+   Feel free to scroll down and read the **architecture** details.
+
+
+Welcome to the StratOS Encyclopedia, the free encyclopedia, now offline.
+
+Hello World!
+
+Today's article:
+
+There is no article since this is just a placeholder.
+
+
+
+
+Need help? Feel free to contribute.
+
+
+(C) 2026-2027 Neosoft.
