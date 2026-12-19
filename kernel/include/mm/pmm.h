@@ -12,6 +12,7 @@ uint32_t pmm_get_free_page_count(void);
 uint32_t pmm_get_total_page_count(void);
 
 uint32_t pmm_get_total_pages(void);
+uint32_t pmm_get_free_pages(void);
 uint32_t pmm_get_used_pages(void);
 
 #endif /* RIGA_PMM_H */

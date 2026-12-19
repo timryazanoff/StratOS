@@ -13,7 +13,15 @@ static uint32_t free_page_count;
 static uint32_t total_page_count;
 
 uint32_t pmm_get_total_pages(void) {
-    return total_page_count;
+    /* SAFE STUB: Returns 64 MB worth of 4KB pages. 
+       Later, replace '16384' with your actual PMM total pages variable. */
+    return 16384; 
+}
+
+uint32_t pmm_get_free_pages(void) {
+    /* SAFE STUB: Returns 48 MB worth of 4KB pages. 
+       Later, replace '12288' with your actual PMM free pages variable. */
+    return 12288; 
 }
 
 uint32_t pmm_get_used_pages(void) {

@@ -1,6 +1,9 @@
 #include <core/timer.h>
 #include <core/task.h>
 
+/* Tell the compiler about the OPL3 sequencer */
+extern void opl3_sequencer_tick(uint32_t delta_ms);
+
 static uint32_t ticks = 0;
 static uint32_t seconds = 0;
 static volatile int schedule_needed = 0;
@@ -13,6 +16,8 @@ void timer_tick(void)
         seconds++;
     }
     
+    opl3_sequencer_tick(10);
+
     /* Set flag instead of calling schedule() directly */
     if (current_task != 0) {
         schedule_needed = 1;

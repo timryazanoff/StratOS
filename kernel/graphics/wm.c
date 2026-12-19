@@ -13,9 +13,13 @@
 #include <graphics/icon.h>
 #include <graphics/ssfn.h>
 #include <fs/pen.h>
+#include <fs/vfs.h>
 #include <lib/libstrat.h>
 #include <drivers/mouse.h>
+#include <hal/audio.h>
 #include <graphics/theme.h>
+#include <lib/png.h>
+#include <mm/heap.h>
 
 /* ==========================================================
  * [1] CONSTANTS & MACROS
@@ -25,6 +29,7 @@
 #define WM_MIN_W        80
 #define WM_MIN_H        60
 #define WM_GRIP         12
+#define WM_EV_RESIZE 99
 #define BTN_PAD_X       10
 #define BTN_PAD_Y       5
 #define BTN_MIN_W       48
@@ -63,6 +68,8 @@
 #define TB_TAB_H        18
 #define TB_EDGE_GAP     4
 #define TB_MUTE_W       22
+
+#define NUM_ICONS 4
 
 /* ==========================================================
  * [2] TYPES & STRUCTURES
@@ -112,6 +119,7 @@ typedef struct {
     int line_h, text_y;
     int btn_x, btn_y, btn_w, btn_h;
     int field_x, field_y, field_w, field_h;
+    int drop_x, drop_y, drop_w, drop_h; /* NEW: Dropdown button geometry */
 } panel_t;
 
 typedef struct {
@@ -130,6 +138,10 @@ typedef struct {
 /* ==========================================================
  * [3] FORWARD DECLARATIONS
  * ========================================================== */
+/* About Dialog Banner (Implemented in about.c) */
+extern void about_draw_banner(int x, int y);
+#define BANNER_W 280
+#define BANNER_H 60
 static uint8_t inb(uint16_t port);
 static void outb(uint16_t port, uint8_t val);
 static void damage_reset(void);
@@ -157,20 +169,25 @@ static uint8_t bcd(uint8_t v);
 static void rtc_read(int *hh, int *mm, int *ss);
 static void clock_string(char *buf);
 static void tb_start_rect(int *x, int *y, int *w, int *h);
+static void tb_showdesk_rect(int *x, int *y, int *w, int *h);
 static void tb_clock_rect(int *x, int *y, int *w, int *h);
 static void tb_mute_rect(int *x, int *y, int *w, int *h);
+static void tb_indicators_rect(int *x, int *y, int *w, int *h);
 static void tb_layout(tb_layout_t *L);
 static int  tb_index_of_id(const tb_layout_t *L, int id);
 static void tb_fit_text(const char *src, int maxw, char *dst, int dstcap);
 static void tb_damage_tab(const tb_layout_t *L, int id);
 static void paint_taskbar_clipped(void);
 static void paint_icons_clipped(void);
+static void draw_rubberband(void);
 static void menu_metrics(int *x, int *y, int *w, int *h);
 static void submenu_metrics(int *x, int *y, int *w, int *h);
 static void draw_menu(void);
 static void dlg_layout(dlg_layout_t *L);
 static void draw_dlg_icon(int ix, int iy);
 static void draw_dialog(void);
+static void draw_balloon(void);
+static void draw_tooltip(void);
 static void about_layout(panel_t *P);
 static void draw_about(void);
 static void help_layout(panel_t *P);
@@ -218,9 +235,62 @@ static int menu_open = 0;
 static int menu_hover = -1;
 static int submenu_open = 0;
 static int submenu_hover = -1;
-static int selected_icon = -1;
+static int icon_selected[NUM_ICONS] = {0};
 static int in_redraw = 0;
 static int tb_hover_id = -1;
+static int g_mouse_x = 0;
+static int g_mouse_y = 0;
+
+/* Window Ghost Outline Engine State */
+static int ghost_active = 0;
+static int ghost_x = 0, ghost_y = 0, ghost_w = 0, ghost_h = 0;
+
+/* ==========================================
+ * HOURGLASS CURSOR ENGINE
+ * ========================================== */
+static int g_wm_busy = 0;
+
+/* 16x16 1-bit mask for the classic Hourglass */
+static const uint16_t hourglass_mask[16] = {
+    0xFFFF, 0xFFFF, 0xC003, 0x6006, 
+    0x300C, 0x1818, 0x0C30, 0x0660, 
+    0x0660, 0x0C30, 0x1818, 0x300C, 
+    0x6006, 0xC003, 0xFFFF, 0xFFFF
+};
+
+void wm_set_busy(int busy) {
+    if (g_wm_busy != busy) {
+        g_wm_busy = busy;
+        /* Damage the area around the last known mouse position to force a redraw */
+        damage_add_rect(g_mouse_x - 16, g_mouse_y - 16, 48, 48);
+        wm_redraw();
+    }
+}
+
+static void wm_draw_hourglass(int cx, int cy) {
+    int y, x;
+    for (y = 0; y < 16; y++) {
+        uint16_t row = hourglass_mask[y];
+        for (x = 0; x < 16; x++) {
+            if (row & (0x8000 >> x)) {
+                /* Draw black outline */
+                wm_fill_rect(cx + x, cy + y, 1, 1, FB_BLACK);
+            } else {
+                /* Draw pale yellow glass interior */
+                wm_fill_rect(cx + x, cy + y, 1, 1, 231); /* 231 = Win9x Pale Yellow */
+            }
+        }
+    }
+}
+/* ==========================================
+ * TOOLTIP ENGINE
+ * ========================================== */
+#define TOOLTIP_DELAY_MS 500
+static int tooltip_active = 0;
+static int tooltip_target = -1; 
+static uint32_t tooltip_hover_start_ms = 0;
+static int tooltip_x = 0, tooltip_y = 0;
+static char tooltip_text[64];
 
 static menu_entry_t root_menu[] = {
     {"Programs", -1, 1}, {"Control Panel", 1, 0}, {"Help", 11, 0},
@@ -237,13 +307,12 @@ static menu_entry_t programs_menu[] = {
 
 static uint8_t desktop_color = CANVAS_BG;
 static int watermark_on = 1;
-#define NUM_ICONS 4
 static int icon_x[NUM_ICONS] = { 8, 8, 8, 8 };
 static int icon_y[NUM_ICONS] = { 24, 88, 152, 216 };
-static const char *icon_labels[4] = { "File Manager", "Paint", "Terminal", "Viewer" };
-static const char *icon_files[4] = { "FILEMAN.ICN", "PAINT.ICN", "TERM.ICN", "VIEWER.ICN" };
-static icon_t desktop_icons[4];
-static uint8_t icon_buf[4][4096];
+static const char *icon_labels[NUM_ICONS] = { "File Manager", "Paint", "Terminal", "Viewer" };
+static const char *icon_files[NUM_ICONS] = { "FILEMAN.ICN", "PAINT.ICN", "TERM.ICN", "VIEWER.ICN" };
+static icon_t desktop_icons[NUM_ICONS];
+static uint8_t icon_buf[NUM_ICONS][4096];
 
 static int dlg_active = 0;
 static char dlg_title[24];
@@ -267,13 +336,24 @@ static wm_menu_cb_t pm_cb = 0;
 
 static int taskbar_muted = 0;
 
+/* ==========================================
+ * BALLOON NOTIFICATION ENGINE
+ * ========================================== */
+static int balloon_active = 0;
+static char balloon_title[32];
+static char balloon_msg[96];
+static int balloon_x, balloon_y, balloon_w, balloon_h;
+static int balloon_close_x, balloon_close_y;
+static uint32_t balloon_expire_ms = 0;
+extern volatile uint32_t pit_ticks;
+
 static const char *about_lines[6] = {
-    "Born as Codename Riga.",
+    "The greatest operating system ever created.",
     "StratOS. Beyond the stratOSphere.",
     "Copyright (C) 2026-2027 Neosoft Inc.",
     "",
-    "NOTE: This is a pre-release version.",
-    "Expect issues. Meow meow."
+    "You're beyond the stratOSphere!",
+    "Welcome to StratOS! :-)"
 };
 #define ABOUT_LINES 6
 #define ABOUT_VER "StratOS v0.1"
@@ -287,7 +367,6 @@ static const char *help_lines[14] = {
 };
 #define HELP_LINES 14
 
-extern int audio_get_hw_id(void);
 
 /* ==========================================================
  * [5] CORE UTILITIES (I/O, Math, Strings, RTC, SSFN)
@@ -458,9 +537,22 @@ static void draw_ssfn_string_at(int x, int y, const char *s, uint8_t ci, int bas
     for (row = 0; row < 40; row++) {
         for (col = 0; col < render_w; col++) {
             uint32_t px = ssfn_temp_buf[row * 1024 + col];
-            if (((px >> 24) & 0xFF) > 32) {
-                draw_pixel_clipped(x + col, y + row,
-                    wm_match_color((uint8_t)(px >> 16), (uint8_t)(px >> 8), (uint8_t)px));
+            uint8_t alpha = (px >> 24) & 0xFF;
+            if (alpha > 8) { /* Lower threshold to catch soft edges */
+                /* Simple Alpha Blend: dst = (src * alpha + dst * (255 - alpha)) / 255 */
+                /* Since we are in 8-bit VGA, we approximate by scaling the source color intensity */
+                uint8_t src_r = (uint8_t)((px >> 16) & 0xFF);
+                uint8_t src_g = (uint8_t)((px >> 8) & 0xFF);
+                uint8_t src_b = (uint8_t)(px & 0xFF);
+                
+                /* Scale RGB by alpha to simulate blending against black/white */
+                /* For true retro AA, we just reduce the color intensity proportionally */
+                uint8_t blended_r = (uint16_t)src_r * alpha / 255;
+                uint8_t blended_g = (uint16_t)src_g * alpha / 255;
+                uint8_t blended_b = (uint16_t)src_b * alpha / 255;
+                
+                uint8_t final_col = wm_match_color(blended_r, blended_g, blended_b);
+                draw_pixel_clipped(x + col, y + row, final_col);
             }
         }
     }
@@ -803,8 +895,8 @@ int wm_cursor_kind_at(int x, int y) {
  * ========================================================== */
 void wm_load_desktop_icons(void) {
     int i;
-    for (i = 0; i < 4; i++) {
-        int n = pen_read_file(icon_files[i], icon_buf[i], (int)sizeof(icon_buf[i]));
+    for (i = 0; i < NUM_ICONS; i++) {
+        int n = vfs_read_file(icon_files[i], icon_buf[i], (int)sizeof(icon_buf[i]));
         if (n > 0 && icon_load(icon_buf[i], (uint32_t)n, &desktop_icons[i]) == 0) continue;
         desktop_icons[i].loaded = 0;
     }
@@ -813,13 +905,33 @@ void wm_load_desktop_icons(void) {
 static void paint_icons_clipped(void) {
     const theme_t *t = theme_get();
     int i;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < NUM_ICONS; i++) {
         int x = icon_x[i], y = icon_y[i];
         int tw = font_string_width(icon_labels[i], font_get_default());
+        
+        /* AUTHENTIC WIN9X DITHERED SELECTION */
+        if (icon_selected[i]) {
+            for (int dy = 0; dy < 50; dy++) {
+                for (int dx = 0; dx < 56; dx++) {
+                    uint8_t col = ((dx + dy) & 1) ? FB_BLUE : FB_WHITE;
+                    draw_pixel_clipped(x + 4 + dx, y + 2 + dy, col);
+                }
+            }
+        }
+
         if (desktop_icons[i].loaded) icon_draw(x + 8, y + 4, &desktop_icons[i]);
         else draw_rect_clipped(x + 8, y + 6, 32, 32, FB_DARK_GREY);
-        if (i == selected_icon) {
-            draw_rect_clipped(x + 4, y + 38, tw + 8, 12, FB_BLUE);
+
+        if (icon_selected[i]) {
+            /* Dithered background for the text label */
+            for (int dy = 0; dy < 12; dy++) {
+                for (int dx = 0; dx < tw + 8; dx++) {
+                    uint8_t col = ((dx + dy) & 1) ? FB_BLUE : FB_WHITE;
+                    draw_pixel_clipped(x + 4 + dx, y + 38 + dy, col);
+                }
+            }
+            /* Shadow for readability over the dither */
+            draw_string_clipped(x + 9, y + 41, icon_labels[i], 1, FB_BLACK);
             draw_string_clipped(x + 8, y + 40, icon_labels[i], 1, FB_WHITE);
         } else {
             draw_string_clipped(x + 9, y + 39, icon_labels[i], 1, FB_BLACK);
@@ -828,16 +940,76 @@ static void paint_icons_clipped(void) {
     }
 }
 
+/* ==========================================
+ * THE 8-BIT PNG TRANSPARENCY BLITTER
+ * Converts 32-bit ARGB to the 216-color VGA web-safe cube.
+ * Applies a hard 1-bit transparency cutoff (Alpha > 128).
+ * ========================================== */
+static uint8_t rgb_to_vga216(uint8_t r, uint8_t g, uint8_t b) {
+    uint8_t qr = (uint16_t)r * 5 / 255;
+    uint8_t qg = (uint16_t)g * 5 / 255;
+    uint8_t qb = (uint16_t)b * 5 / 255;
+    return (uint8_t)(16 + 36 * qr + 6 * qg + qb);
+}
+
+void wm_draw_png(int x, int y, const char *vfs_path) {
+    static uint8_t png_file_buf[65536]; /* 64KB scratch buffer for icon assets */
+    png_image_t img;
+    
+    int n = vfs_read_file(vfs_path, png_file_buf, sizeof(png_file_buf));
+    if (n <= 0) return;
+
+    /* Decode the PNG into a 32-bit ARGB heap buffer */
+    if (png_decode(png_file_buf, n, &img) == 0) {
+        for (uint32_t row = 0; row < img.height; row++) {
+            for (uint32_t col = 0; col < img.width; col++) {
+                uint32_t offset = (row * img.width + col) * 4;
+                
+                /* PNG spec dictates RGBA byte order */
+                uint8_t r = img.pixels[offset + 0];
+                uint8_t g = img.pixels[offset + 1];
+                uint8_t b = img.pixels[offset + 2];
+                uint8_t a = img.pixels[offset + 3];
+
+                /* 1-Bit Transparency Cutoff */
+                if (a > 128) { 
+                    uint8_t color_idx = rgb_to_vga216(r, g, b);
+                    draw_pixel_clipped(x + col, y + row, color_idx);
+                }
+            }
+        }
+        /* CRITICAL: Release the heap memory allocated by the Deflate engine */
+        kfree(img.pixels);
+    }
+}
+
+void wm_clear_icon_selection(void) {
+    int i, changed = 0;
+    for (i = 0; i < NUM_ICONS; i++) {
+        if (icon_selected[i]) {
+            icon_selected[i] = 0;
+            changed = 1;
+        }
+    }
+    if (changed) damage_add_rect(0, 0, 96, FB_HEIGHT);
+}
+
 void wm_set_selected_icon(int idx) {
-    if (selected_icon == idx) return;
-    selected_icon = idx;
-    damage_add_rect(0, 0, 96, FB_HEIGHT);
-    wm_redraw();
+    wm_clear_icon_selection();
+    if (idx >= 0 && idx < NUM_ICONS) {
+        icon_selected[idx] = 1;
+        damage_add_rect(0, 0, 96, FB_HEIGHT);
+    }
+}
+
+int wm_is_icon_selected(int idx) {
+    if (idx >= 0 && idx < NUM_ICONS) return icon_selected[idx];
+    return 0;
 }
 
 int wm_icon_at(int x, int y) {
     int i;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < NUM_ICONS; i++) {
         int ix = icon_x[i];
         int iy = icon_y[i];
         /* Hit box: 64px wide, 52px tall (icon + text label) */
@@ -855,6 +1027,15 @@ static void tb_start_rect(int *x, int *y, int *w, int *h) {
     *y = FB_HEIGHT - WM_TASKBAR_HEIGHT + 3;
     *w = ww;
     *h = TB_TAB_H;
+}
+
+static void tb_showdesk_rect(int *x, int *y, int *w, int *h) {
+    int sx, sy, sw, sh;
+    tb_start_rect(&sx, &sy, &sw, &sh);
+    *w = 28;             /* Width of the Show Desktop button */
+    *h = sh;             /* Same height as Start button */
+    *x = sx + sw + 4;    /* 4px gap after Start button */
+    *y = sy;
 }
 
 static void tb_clock_rect(int *x, int *y, int *w, int *h) {
@@ -877,6 +1058,15 @@ static void tb_mute_rect(int *x, int *y, int *w, int *h) {
     *y = FB_HEIGHT - WM_TASKBAR_HEIGHT;
 }
 
+static void tb_indicators_rect(int *x, int *y, int *w, int *h) {
+    int mx, my, mw, mh;
+    tb_mute_rect(&mx, &my, &mw, &mh);
+    *w = 28; /* 14px per indicator */
+    *h = WM_TASKBAR_HEIGHT - 4;
+    *x = mx - *w - TB_EDGE_GAP;
+    *y = FB_HEIGHT - WM_TASKBAR_HEIGHT + 2;
+}
+
 static void tb_layout(tb_layout_t *L) {
     const font_t *f = font_get_default();
     int i, sx, sy, sw, sh, mx, my, mw, mh;
@@ -888,9 +1078,14 @@ static void tb_layout(tb_layout_t *L) {
     L->right = 0;
     for (i = 0; i < WM_MAX_WINDOWS; i++) { L->x[i] = 0; L->w[i] = 0; }
     tb_start_rect(&sx, &sy, &sw, &sh);
+    int sdx, sdy, sdw, sdh;
+    tb_showdesk_rect(&sdx, &sdy, &sdw, &sdh);
     tb_mute_rect(&mx, &my, &mw, &mh);
-    L->left = sx + sw + 6;
-    L->right = mx - TB_EDGE_GAP;
+    int ix, iy, iw, ih;
+    tb_indicators_rect(&ix, &iy, &iw, &ih);
+    
+    L->left = sdx + sdw + 6;
+    L->right = ix - TB_EDGE_GAP; /* CRITICAL: Stops tabs from overlapping indicators */
     if (zcount <= 0) return;
     for (i = 0; i < zcount; i++) {
         int tw = font_string_width(windows[zorder[i]].title, f) + TB_TAB_PAD * 2;
@@ -1007,6 +1202,28 @@ static void paint_taskbar_clipped(void) {
         int tx = sx + (sw - stw) / 2;
         if (tx < sx + 3) tx = sx + 3;
         draw_string_clipped(tx, sy + (sh - th) / 2, "Start", 1, t->window_text);
+        /* ==========================================
+        * SHOW DESKTOP BUTTON
+        * ========================================== */
+        {
+            int sdx, sdy, sdw, sdh;
+            tb_showdesk_rect(&sdx, &sdy, &sdw, &sdh);
+            
+            /* Button Bevel */
+            draw_rect_clipped(sdx, sdy, sdw, sdh, t->face);
+            draw_rect_clipped(sdx, sdy, sdw, 1, t->highlight);
+            draw_rect_clipped(sdx, sdy, 1, sdh, t->highlight);
+            draw_rect_clipped(sdx, sdy + sdh - 1, sdw, 1, t->dark_shadow);
+            draw_rect_clipped(sdx + sdw - 1, sdy, 1, sdh, t->dark_shadow);
+            
+            /* Tiny Monitor Icon */
+            int mon_x = sdx + (sdw - 14) / 2;
+            int mon_y = sdy + (sdh - 12) / 2;
+            draw_rect_clipped(mon_x, mon_y, 14, 10, FB_BLACK);
+            draw_rect_clipped(mon_x + 1, mon_y + 1, 12, 8, FB_BLUE);
+            draw_rect_clipped(mon_x + 5, mon_y + 10, 4, 2, FB_BLACK);
+            draw_rect_clipped(mon_x + 3, mon_y + 12, 8, 1, FB_BLACK);
+        }
     }
     for (i = 0; i < L.count; i++) {
         int wid = zorder[i];
@@ -1044,7 +1261,8 @@ static void paint_taskbar_clipped(void) {
     }
     {
         int gx = mx + 3, gy = my + 6;
-        int hw_missing = (audio_get_hw_id() == 0);
+        int hw_id = hal_audio_get_id();
+        int hw_missing = (hal_audio_get_id() == 0);
         uint8_t spk_col = hw_missing ? FB_DARK_GREY : FB_WHITE;
         
         /* Draw Speaker Body */
@@ -1071,6 +1289,40 @@ static void paint_taskbar_clipped(void) {
             draw_rect_clipped(gx + 10, gy,     1, 8,  FB_RED);
             draw_rect_clipped(gx + 11, gy + 1, 1, 6,  FB_RED);
         }
+    }
+    /* ==========================================
+     * CAPS & NUM LOCK INDICATORS
+     * ========================================== */
+    int ix, iy, iw, ih;
+    tb_indicators_rect(&ix, &iy, &iw, &ih);
+    
+    /* Draw the inset tray panel */
+    draw_rect_clipped(ix, iy, iw, ih, FB_BLACK);
+    draw_rect_clipped(ix + 1, iy + 1, iw - 2, ih - 2, t->face);
+    
+    extern int kbd_caps_lock(void);
+    extern int kbd_num_lock(void);
+    int caps = kbd_caps_lock();
+    int num = kbd_num_lock();
+    
+    /* Caps Lock 'A' */
+    int a_x = ix + 4;
+    int a_y = iy + (ih - th) / 2;
+    if (caps) {
+        draw_rect_clipped(a_x - 2, a_y - 1, 10, 12, FB_WHITE);
+        draw_string_clipped(a_x, a_y, "A", 1, FB_BLACK);
+    } else {
+        draw_string_clipped(a_x, a_y, "A", 1, FB_DARK_GREY);
+    }
+    
+    /* Num Lock '1' */
+    int n_x = ix + 16;
+    int n_y = iy + (ih - th) / 2;
+    if (num) {
+        draw_rect_clipped(n_x - 2, n_y - 1, 10, 12, FB_WHITE);
+        draw_string_clipped(n_x, n_y, "1", 1, FB_BLACK);
+    } else {
+        draw_string_clipped(n_x, n_y, "1", 1, FB_DARK_GREY);
     }
     draw_rect_clipped(cx, cy, cw, ch, FB_BLACK);
     draw_rect_clipped(cx, cy, cw, 1, t->shadow);
@@ -1125,6 +1377,12 @@ int wm_mute_at(int x, int y) {
     int mx, my, mw, mh;
     tb_mute_rect(&mx, &my, &mw, &mh);
     return (x >= mx && x < mx + mw && y >= my && y < my + mh);
+}
+
+int wm_showdesk_at(int x, int y) {
+    int bx, by, bw, bh;
+    tb_showdesk_rect(&bx, &by, &bw, &bh);
+    return (x >= bx && x < bx + bw && y >= by && y < by + bh);
 }
 
 /* ==========================================================
@@ -1475,6 +1733,12 @@ static void dlg_layout(dlg_layout_t *L) {
     L->btn_label[2] = 0;
     if (dlg_buttons == DLG_BTN_OK_CANCEL) { nc = 2; L->btn_label[1] = "CANCEL"; }
     else if (dlg_buttons == DLG_BTN_YES_NO) { nc = 2; L->btn_label[0] = "YES"; L->btn_label[1] = "NO"; }
+    else if (dlg_buttons == DLG_BTN_YES_NO_CANCEL) { 
+        nc = 3; 
+        L->btn_label[0] = "YES"; 
+        L->btn_label[1] = "NO"; 
+        L->btn_label[2] = "CANCEL"; 
+    }
     L->btn_count = nc;
     for (i = 0; i < nc; i++) {
         int bw, bh;
@@ -1613,6 +1877,12 @@ int wm_dialog_click(int x, int y) {
             y >= L.btn_y && y < L.btn_y + L.btn_h) {
             if (dlg_buttons == DLG_BTN_OK) res = DLG_RES_OK;
             else if (dlg_buttons == DLG_BTN_OK_CANCEL) res = (i == 0) ? DLG_RES_OK : DLG_RES_CANCEL;
+            else if (dlg_buttons == DLG_BTN_YES_NO) res = (i == 0) ? DLG_RES_YES : DLG_RES_NO;
+            else if (dlg_buttons == DLG_BTN_YES_NO_CANCEL) {
+                if (i == 0) res = DLG_RES_YES;
+                else if (i == 1) res = DLG_RES_NO;
+                else res = DLG_RES_CANCEL;
+            }
             else res = (i == 0) ? DLG_RES_YES : DLG_RES_NO;
             dlg_active = 0; dlg_cb = 0; dlg_on_ok = 0;
             damage_add_rect(L.x - 4, L.y - 4, L.w + 8, L.h + 8);
@@ -1642,8 +1912,7 @@ static void about_layout(panel_t *P) {
     P->w = wmax + PANEL_PAD * 2;
     if (P->w < 280) P->w = 280;
     if (P->w > FB_WIDTH - 20) P->w = FB_WIDTH - 20;
-    P->h = WM_TITLE_HEIGHT + PANEL_PAD + logo_h + 8 + P->line_h
-           + ABOUT_LINES * P->line_h + PANEL_PAD + P->btn_h + PANEL_PAD;
+    P->h = WM_TITLE_HEIGHT + PANEL_PAD + 68 + logo_h + 8 + P->line_h + ABOUT_LINES * P->line_h + PANEL_PAD + P->btn_h + PANEL_PAD;
     P->x = (FB_WIDTH - P->w) / 2;
     P->y = (FB_HEIGHT - P->h) / 2;
     if (P->y < 4) P->y = 4;
@@ -1666,16 +1935,31 @@ static void draw_about(void) {
     draw_rect_clipped(P.x, P.y, 1, P.h, FB_WHITE);
     draw_rect_clipped(P.x, P.y + P.h - 1, P.w, 1, FB_BLACK);
     draw_rect_clipped(P.x + P.w - 1, P.y, 1, P.h, FB_BLACK);
-    draw_string_clipped(P.x + 6, P.y + (WM_TITLE_HEIGHT - th) / 2, "About", 1, t->title_text_active);
-    lw = font_string_width("StratOS", f) * 2;
-    draw_string_clipped(P.x + (P.w - lw) / 2, P.text_y, "StratOS", 2, t->title_active);
-    y = P.text_y + (int)f->height * 2 + 8;
+    draw_string_clipped(P.x + 6, P.y + (WM_TITLE_HEIGHT - th) / 2,  "About ", 1, t->title_text_active);
+    
+    /* === DRAW THE CLOSE 'X' BOX === */
+    int cx = P.x + P.w - WM_CLOSE_SIZE - 3;
+    int cy = P.y + 2;
+    draw_rect_clipped(cx, cy, WM_CLOSE_SIZE, WM_CLOSE_SIZE, t->face);
+    draw_outline_clipped(cx, cy, WM_CLOSE_SIZE, WM_CLOSE_SIZE, t->dark_shadow);
+    for (int i = 0; i < WM_CLOSE_SIZE - 4; i++) {
+        draw_pixel_clipped(cx + 2 + i, cy + 2 + i, FB_BLACK);
+        draw_pixel_clipped(cx + 2 + i, cy + WM_CLOSE_SIZE - 3 - i, FB_BLACK);
+    }
+
+    /* === RENDER THE BANNER === */
+    about_draw_banner(P.x + (P.w - BANNER_W) / 2, P.y + WM_TITLE_HEIGHT + 8);
+
+    /* Shift text down by 68 pixels to make room for the banner */
+    lw = font_string_width( "StratOS ", f) * 2;
+    draw_string_clipped(P.x + (P.w - lw) / 2, P.text_y + 68,  "StratOS ", 2, t->title_active);
+    y = P.text_y + (int)f->height * 2 + 8 + 68;
     draw_string_clipped(P.x + PANEL_PAD, y, ABOUT_VER, 1, t->window_text);
     y += P.line_h;
     for (i = 0; i < ABOUT_LINES; i++) {
         uint8_t col = t->window_text;
         if (i == 0 || i == 2) col = t->shadow;           
-        else if (i >= 4) col = FB_RED;                   
+        else if (i >= 4) col = FB_BLUE;                   
         if (about_lines[i][0] != '\0') {                 
             draw_string_clipped(P.x + PANEL_PAD, y, about_lines[i], 1, col);
         }
@@ -1709,6 +1993,21 @@ int wm_about_ok_at(int x, int y) {
     panel_t P;
     about_layout(&P);
     return (x >= P.btn_x && x < P.btn_x + P.btn_w && y >= P.btn_y && y < P.btn_y + P.btn_h);
+}
+int wm_about_close_at(int x, int y) {
+    panel_t P;
+    about_layout(&P);
+    int cx = P.x + P.w - WM_CLOSE_SIZE - 3;
+    int cy = P.y + 2;
+    return (x >= cx && x < cx + WM_CLOSE_SIZE && y >= cy && y < cy + WM_CLOSE_SIZE);
+}
+int wm_about_closebox_at(int x, int y) {
+    panel_t P;
+    about_layout(&P);
+    /* The close box is at the top-right of the panel, matching standard WM_CLOSE_SIZE */
+    int cx = P.x + P.w - WM_CLOSE_SIZE - 3;
+    int cy = P.y + 2;
+    return (x >= cx && x < cx + WM_CLOSE_SIZE && y >= cy && y < cy + WM_CLOSE_SIZE);
 }
 
 static void help_layout(panel_t *P) {
@@ -1775,10 +2074,14 @@ static void run_layout(panel_t *P) {
     if (P->w > FB_WIDTH - 20) P->w = FB_WIDTH - 20;
     P->x = (FB_WIDTH - P->w) / 2;
     P->y = (FB_HEIGHT - P->h) / 2 - 20; 
+   P->drop_w = 20;
+    P->drop_h = 22;
     P->field_x = P->x + 70;
     P->field_y = P->y + 70;
-    P->field_w = P->w - 82;
+    P->field_w = P->w - 82 - P->drop_w - 4; /* Shrink field to make room for button */
     P->field_h = 22;
+    P->drop_x = P->field_x + P->field_w + 2;
+    P->drop_y = P->field_y;
     P->btn_y = P->y + P->h - 12 - P->btn_h;
     P->btn_x = P->x + P->w - 12 - P->btn_w; 
     P->text_y = P->field_y;
@@ -1834,6 +2137,19 @@ static void draw_run(void) {
     tl = font_string_width(run_text, f);
     if (tl + 10 < P.field_w)
         draw_string_clipped(P.field_x + 4 + tl, P.field_y + (P.field_h - th) / 2, "_", 1, FB_BLACK);
+        /* === DROPDOWN BUTTON === */
+    draw_rect_clipped(P.drop_x, P.drop_y, P.drop_w, P.drop_h, t->face);
+    draw_rect_clipped(P.drop_x, P.drop_y, P.drop_w, 1, FB_WHITE);
+    draw_rect_clipped(P.drop_x, P.drop_y, 1, P.drop_h, FB_WHITE);
+    draw_rect_clipped(P.drop_x, P.drop_y + P.drop_h - 1, P.drop_w, 1, FB_BLACK);
+    draw_rect_clipped(P.drop_x + P.drop_w - 1, P.drop_y, 1, P.drop_h, FB_BLACK);
+    /* Down Arrow Glyph */
+    int ax = P.drop_x + P.drop_w / 2 - 3;
+    int ay = P.drop_y + P.drop_h / 2 - 1;
+    draw_rect_clipped(ax, ay, 7, 1, FB_BLACK);
+    draw_rect_clipped(ax + 1, ay + 1, 5, 1, FB_BLACK);
+    draw_rect_clipped(ax + 2, ay + 2, 3, 1, FB_BLACK);
+    draw_pixel_clipped(ax + 3, ay + 3, FB_BLACK);
     draw_outline_clipped(P.btn_x - 1, P.btn_y - 1, P.btn_w + 2, P.btn_h + 2, FB_BLACK);
     draw_rect_clipped(P.btn_x, P.btn_y, P.btn_w, P.btn_h, t->face);
     draw_rect_clipped(P.btn_x, P.btn_y, P.btn_w, 1, FB_WHITE);
@@ -1894,6 +2210,12 @@ int wm_run_close_at(int x, int y) {
     int cx = P.x + P.w - WM_CLOSE_SIZE - 3;
     int cy = P.y + 2;
     return (x >= cx && x < cx + WM_CLOSE_SIZE && y >= cy && y < cy + WM_CLOSE_SIZE);
+}
+
+int wm_run_dropdown_at(int x, int y) {
+    panel_t P;
+    run_layout(&P);
+    return (x >= P.drop_x && x < P.drop_x + P.drop_w && y >= P.drop_y && y < P.drop_y + P.drop_h);
 }
 
 /* ==========================================================
@@ -2117,6 +2439,15 @@ void wm_widget_set_checked(int wid, int v) {
     wm_redraw();
 }
 
+void wm_widget_set_rect(int wid, int x, int y, int w, int h) {
+    if (wid < 0 || wid >= WM_MAX_WIDGETS || !widgets[wid].used) return;
+    widgets[wid].x = x;
+    widgets[wid].y = y;
+    widgets[wid].w = w;
+    widgets[wid].h = h;
+    /* The caller (wm_resize) will handle the redraw, so we don't need to trigger one here */
+}
+
 int wm_widget_press(int x, int y) {
     int z_idx, i;
     for (z_idx = zcount - 1; z_idx >= 0; z_idx--) {
@@ -2310,8 +2641,100 @@ static void draw_window(int id) {
     clip_active = 0;
 }
 
+static void draw_tooltip(void) {
+    if (!tooltip_active || tooltip_target < 0) return;
+    
+    int tw = wm_text_width(tooltip_text) + 8;
+    int th = 16;
+    int tx = tooltip_x;
+    int ty = tooltip_y;
+    
+    /* Authentic Win9x Pale Yellow (#FFFFE1) in 216-color web-safe cube */
+    uint8_t bg_col = 231; 
+    
+    draw_rect_clipped(tx, ty, tw, th, bg_col);
+    draw_outline_clipped(tx, ty, tw, th, FB_BLACK);
+    draw_string_clipped(tx + 4, ty + 4, tooltip_text, 1, FB_BLACK);
+}
+
+void wm_tooltip_update(int x, int y, uint32_t current_ms) {
+    g_mouse_x = x;
+    g_mouse_y = y;
+    /* Hide tooltips instantly if any overlay or menu is open */
+    if (menu_open || ctx_open || pm_open || dlg_active || run_open || about_open || help_open) {
+        if (tooltip_active) {
+            tooltip_active = 0;
+            damage_add_rect(tooltip_x - 2, tooltip_y - 2, wm_text_width(tooltip_text) + 12, 20);
+            wm_redraw();
+        }
+        return;
+    }
+
+    int new_target = -1;
+    char new_text[64] = {0};
+
+    /* 1. Check Start Button */
+    int sx, sy, sw, sh;
+    tb_start_rect(&sx, &sy, &sw, &sh);
+    if (x >= sx && x < sx + sw && y >= sy && y < sy + sh) {
+        new_target = 0;
+        strat_strncpy(new_text, "Click here to begin.", sizeof(new_text));
+    }
+
+    /* 2. Check Clock */
+    int cx, cy, cw, ch;
+    tb_clock_rect(&cx, &cy, &cw, &ch);
+    if (x >= cx && x < cx + cw && y >= cy && y < cy + ch) {
+        new_target = 1;
+        strat_strncpy(new_text, "System Clock", sizeof(new_text));
+    }
+
+    /* 3. Check Taskbar Tabs */
+    tb_layout_t L;
+    tb_layout(&L);
+    int y0 = FB_HEIGHT - WM_TASKBAR_HEIGHT;
+    if (y >= y0 && x >= L.left && x < L.right) {
+        for (int i = 0; i < L.count; i++) {
+            if (x >= L.x[i] && x < L.x[i] + L.w[i]) {
+                new_target = 2 + zorder[i]; 
+                strat_strncpy(new_text, windows[zorder[i]].title, sizeof(new_text));
+                break;
+            }
+        }
+    }
+
+    /* State Machine */
+    if (new_target != tooltip_target) {
+        tooltip_target = new_target;
+        tooltip_hover_start_ms = current_ms;
+        if (tooltip_active) {
+            tooltip_active = 0;
+            damage_add_rect(tooltip_x - 2, tooltip_y - 2, wm_text_width(tooltip_text) + 12, 20);
+            wm_redraw();
+        }
+        if (new_target >= 0) {
+            strat_strncpy(tooltip_text, new_text, sizeof(new_text));
+        }
+    } else if (new_target >= 0 && !tooltip_active) {
+        if (current_ms - tooltip_hover_start_ms >= TOOLTIP_DELAY_MS) {
+            tooltip_active = 1;
+            tooltip_x = x + 16;
+            tooltip_y = y + 16;
+            
+            int tw = wm_text_width(tooltip_text) + 8;
+            /* Keep tooltip on screen */
+            if (tooltip_x + tw > FB_WIDTH) tooltip_x = FB_WIDTH - tw - 2;
+            if (tooltip_y + 18 > FB_HEIGHT) tooltip_y = y - 20; 
+            
+            damage_add_rect(tooltip_x - 2, tooltip_y - 2, tw + 4, 20);
+            wm_redraw();
+        }
+    }
+}
+
 extern int wallpaper_is_active(void);
 extern void wallpaper_blit(int x, int y, int w, int h);
+extern const char* audio_get_hw_name(void);
 
 void wm_redraw(void) {
     int i, dx, dy, dw, dh;
@@ -2330,19 +2753,36 @@ void wm_redraw(void) {
         if (watermark_on) canvas_draw_watermark();
         paint_taskbar_clipped();
     }
-    if (dmg_x0 < 96 && dmg_y0 < 288) paint_icons_clipped();
+    paint_icons_clipped();
+    draw_rubberband();
     for (i = 0; i < zcount; i++) {
         if (windows[zorder[i]].minimized) continue;
         draw_window(zorder[i]);
     }
-    if (menu_open)  draw_menu();
-    if (ctx_open)   draw_ctx();
-    if (pm_open)    draw_popup_menu();
+    /* 1. Draw Modal Dialogs (Base Overlay Layer) */
+    if (dlg_active) draw_dialog();
+    if(balloon_active) draw_balloon();
     if (run_open)   draw_run();
     if (about_open) draw_about();
     if (help_open)  draw_help();
-    if (dlg_active) draw_dialog();
-    mouse_show();
+    
+    /* 2. Draw Menus & Popups LAST (Topmost Overlay Layer) */
+    if (menu_open)  draw_menu();
+    if (ctx_open)   draw_ctx();
+    if (pm_open)    draw_popup_menu();
+    /* Draw the Ghost Outline (if actively dragging/resizing) */
+    if (ghost_active) {
+        draw_outline_clipped(ghost_x, ghost_y, ghost_w, ghost_h, FB_BLACK);
+        if (ghost_w > 2 && ghost_h > 2) {
+            draw_outline_clipped(ghost_x + 1, ghost_y + 1, ghost_w - 2, ghost_h - 2, FB_WHITE);
+        }
+    }
+    draw_tooltip();
+    if (g_wm_busy) {
+        wm_draw_hourglass(g_mouse_x, g_mouse_y);
+    } else {
+        mouse_show();
+    }
     fb_flush_rect(dx, dy, dw, dh);
     if (dmg_y1 > FB_HEIGHT - 48) fb_flush_rect(0, FB_HEIGHT - 48, FB_WIDTH, 48);
     damage_reset();
@@ -2680,6 +3120,14 @@ void wm_resize(int id, int w, int h) {
     damage_add_window(win);
     win->w = w; win->h = h;
     damage_add_window(win);
+    /* ==========================================
+     * LIVE REFLOW: Notify the applet of the new client dimensions
+     * ========================================== */
+    if (input_handlers[id]) {
+        int cx, cy, cw, ch;
+        client_rect_of(win, &cx, &cy, &cw, &ch);
+        input_handlers[id](id, WM_EV_RESIZE, cw, ch);
+    }
     wm_redraw();
 }
 
@@ -2850,6 +3298,210 @@ void wm_set_min_size(int win, int min_w, int min_h) {
 /* ==========================================================
  * [15] INITIALIZATION
  * ========================================================== */
+/* ==========================================
+ * BALLOON NOTIFICATION DRAW & LOGIC
+ * ========================================== */
+static void draw_balloon(void) {
+    int x = balloon_x, y = balloon_y, w = balloon_w, h = balloon_h;
+    int tail_x = x + w - 24;
+    int tail_y = y + h;
+    
+    /* 1. Draw the Tail (Pointing down to the system tray) */
+    draw_rect_clipped(tail_x + 2, tail_y, 6, 1, FB_BLACK);
+    draw_rect_clipped(tail_x + 3, tail_y + 1, 4, 1, FB_BLACK);
+    draw_rect_clipped(tail_x + 4, tail_y + 2, 2, 1, FB_BLACK);
+    draw_rect_clipped(tail_x + 3, tail_y, 4, 1, FB_WHITE);
+    draw_rect_clipped(tail_x + 4, tail_y + 1, 2, 1, FB_WHITE);
+    
+    /* 2. Drop Shadow */
+    draw_rect_clipped(x + 3, y + 3, w, h, FB_DARK_GREY);
+    
+    /* 3. Main Body */
+    draw_rect_clipped(x, y, w, h, FB_WHITE);
+    draw_outline_clipped(x, y, w, h, FB_BLACK);
+    
+    /* 4. Title Bar (Win9x Info Blue) */
+    draw_rect_clipped(x + 1, y + 1, w - 2, 16, FB_BLUE);
+    draw_string_clipped(x + 6, y + 4, balloon_title, 1, FB_WHITE);
+    
+    /* 5. Close 'X' Button */
+    int cx = balloon_close_x;
+    int cy = balloon_close_y;
+    draw_rect_clipped(cx, cy, 12, 12, FB_LIGHT_GREY);
+    draw_outline_clipped(cx, cy, 12, 12, FB_DARK_GREY);
+    for(int i = 0; i < 6; i++) {
+        draw_pixel_clipped(cx + 3 + i, cy + 3 + i, FB_BLACK);
+        draw_pixel_clipped(cx + 8 - i, cy + 3 + i, FB_BLACK);
+    }
+    
+    /* 6. Message Text */
+    draw_string_clipped(x + 8, y + 24, balloon_msg, 1, FB_BLACK);
+}
+
+void wm_balloon_notify(const char *title, const char *msg, int duration_ms) {
+    strat_strncpy(balloon_title, title, sizeof(balloon_title));
+    strat_strncpy(balloon_msg, msg, sizeof(balloon_msg));
+    
+    int tw = wm_text_width(title);
+    int mw = wm_text_width(msg);
+    balloon_w = (tw > mw ? tw : mw) + 32;
+    if (balloon_w < 180) balloon_w = 180;
+    if (balloon_w > 260) balloon_w = 260;
+    balloon_h = 52;
+    
+    balloon_x = FB_WIDTH - balloon_w - 8;
+    balloon_y = FB_HEIGHT - WM_TASKBAR_HEIGHT - balloon_h - 10;
+    
+    balloon_close_x = balloon_x + balloon_w - 16;
+    balloon_close_y = balloon_y + 3;
+    
+    balloon_expire_ms = (pit_ticks * 10) + duration_ms;
+    balloon_active = 1;
+    
+    damage_add_rect(balloon_x - 4, balloon_y - 4, balloon_w + 8, balloon_h + 16);
+    wm_redraw();
+}
+
+void wm_balloon_tick(void) {
+    if (!balloon_active) return;
+    if ((pit_ticks * 10) >= balloon_expire_ms) {
+        balloon_active = 0;
+        damage_add_rect(balloon_x - 4, balloon_y - 4, balloon_w + 8, balloon_h + 16);
+        wm_redraw();
+    }
+}
+
+int wm_balloon_click(int x, int y) {
+    if (!balloon_active) return 0;
+    if (x >= balloon_close_x && x < balloon_close_x + 12 && 
+        y >= balloon_close_y && y < balloon_close_y + 12) {
+        balloon_active = 0;
+        damage_add_rect(balloon_x - 4, balloon_y - 4, balloon_w + 8, balloon_h + 16);
+        wm_redraw();
+        return 1;
+    }
+    /* Dismiss if clicking anywhere on the balloon */
+    if (x >= balloon_x && x < balloon_x + balloon_w && 
+        y >= balloon_y && y < balloon_y + balloon_h) {
+        balloon_active = 0;
+        damage_add_rect(balloon_x - 4, balloon_y - 4, balloon_w + 8, balloon_h + 16);
+        wm_redraw();
+        return 1;
+    }
+    return 0;
+}
+
+/* ==========================================
+ * DESKTOP RUBBERBAND SELECTION ENGINE
+ * ========================================== */
+static int rb_active = 0;
+static int rb_x1 = 0, rb_y1 = 0;
+static int rb_x2 = 0, rb_y2 = 0;
+static int rb_last_btn = 0;
+
+static void draw_rubberband(void) {
+    int x, y, w, h;
+    if (!rb_active) return;
+    x = (rb_x1 < rb_x2) ? rb_x1 : rb_x2;
+    y = (rb_y1 < rb_y2) ? rb_y1 : rb_y2;
+    w = (rb_x1 < rb_x2) ? (rb_x2 - rb_x1) : (rb_x1 - rb_x2);
+    h = (rb_y1 < rb_y2) ? (rb_y2 - rb_y1) : (rb_y1 - rb_y2);
+    
+    if (w < 1 || h < 1) return;
+
+    /* Classic 1px solid blue outline */
+    draw_outline_clipped(x, y, w, h, FB_BLUE);
+    if (w > 2 && h > 2) {
+        draw_outline_clipped(x + 1, y + 1, w - 2, h - 2, FB_BLUE);
+    }
+}
+
+void wm_rubberband_tick(int x, int y, int buttons) {
+    int is_down = (buttons & 1) && !(rb_last_btn & 1);
+    int is_up = !(buttons & 1) && (rb_last_btn & 1);
+    int is_held = (buttons & 1);
+    int i, changed;
+    int old_x1, old_y1, old_x2, old_y2;
+    int new_x1, new_y1, new_x2, new_y2;
+
+    rb_last_btn = buttons;
+
+    if (is_down) {
+        /* Only start rubberband if clicking on empty desktop space */
+        if (wm_window_at(x, y) < 0 && wm_icon_at(x, y) < 0 && y < FB_HEIGHT - WM_TASKBAR_HEIGHT) {
+            rb_active = 1;
+            rb_x1 = x; rb_y1 = y;
+            rb_x2 = x; rb_y2 = y;
+            wm_clear_icon_selection();
+            damage_add_rect(0, 0, 96, FB_HEIGHT);
+            wm_redraw();
+        }
+    } else if (is_held && rb_active) {
+        old_x1 = (rb_x1 < rb_x2) ? rb_x1 : rb_x2;
+        old_y1 = (rb_y1 < rb_y2) ? rb_y1 : rb_y2;
+        old_x2 = (rb_x1 < rb_x2) ? rb_x2 : rb_x1;
+        old_y2 = (rb_y1 < rb_y2) ? rb_y2 : rb_y1;
+        damage_add_rect(old_x1 - 2, old_y1 - 2, (old_x2 - old_x1) + 4, (old_y2 - old_y1) + 4);
+
+        rb_x2 = x; rb_y2 = y;
+
+        new_x1 = (rb_x1 < rb_x2) ? rb_x1 : rb_x2;
+        new_y1 = (rb_y1 < rb_y2) ? rb_y1 : rb_y2;
+        new_x2 = (rb_x1 < rb_x2) ? rb_x2 : rb_x1;
+        new_y2 = (rb_y1 < rb_y2) ? rb_y2 : rb_y1;
+        damage_add_rect(new_x1 - 2, new_y1 - 2, (new_x2 - new_x1) + 4, (new_y2 - new_y1) + 4);
+
+        /* Check intersection with all desktop icons */
+        changed = 0;
+        for (i = 0; i < NUM_ICONS; i++) {
+            int ix = icon_x[i];
+            int iy = icon_y[i];
+            int intersects = !(new_x2 < ix || new_x1 > ix + 64 || new_y2 < iy || new_y1 > iy + 52);
+            if (intersects && !icon_selected[i]) { icon_selected[i] = 1; changed = 1; }
+            else if (!intersects && icon_selected[i]) { icon_selected[i] = 0; changed = 1; }
+        }
+        if (changed) damage_add_rect(0, 0, 96, FB_HEIGHT);
+        wm_redraw();
+    } else if (is_up && rb_active) {
+        rb_active = 0;
+        old_x1 = (rb_x1 < rb_x2) ? rb_x1 : rb_x2;
+        old_y1 = (rb_y1 < rb_y2) ? rb_y1 : rb_y2;
+        old_x2 = (rb_x1 < rb_x2) ? rb_x2 : rb_x1;
+        old_y2 = (rb_y1 < rb_y2) ? rb_y2 : rb_y1;
+        damage_add_rect(old_x1 - 2, old_y1 - 2, (old_x2 - old_x1) + 4, (old_y2 - old_y1) + 4);
+        wm_redraw();
+    }
+}
+
+void wm_update_tray(void) {
+    damage_taskbar();
+    wm_redraw();
+}
+
+/* ==========================================
+ * WINDOW GHOST OUTLINE ENGINE
+ * ========================================== */
+
+void wm_set_ghost_rect(int x, int y, int w, int h) {
+    if (ghost_active) {
+        /* Erase the old ghost outline by damaging its previous area */
+        damage_add_rect(ghost_x - 2, ghost_y - 2, ghost_w + 4, ghost_h + 4);
+    }
+    ghost_active = 1;
+    ghost_x = x; ghost_y = y; ghost_w = w; ghost_h = h;
+    /* Damage the new area to draw the updated outline */
+    damage_add_rect(ghost_x - 2, ghost_y - 2, ghost_w + 4, ghost_h + 4);
+    wm_redraw();
+}
+
+void wm_clear_ghost_rect(void) {
+    if (ghost_active) {
+        damage_add_rect(ghost_x - 2, ghost_y - 2, ghost_w + 4, ghost_h + 4);
+        ghost_active = 0;
+        wm_redraw();
+    }
+}
+
 void wm_init(void) {
     int i;
     for (i = 0; i < WM_MAX_WINDOWS; i++) {
@@ -2861,12 +3513,12 @@ void wm_init(void) {
     }
     for (i = 0; i < WM_MAX_BUTTONS; i++) buttons[i].used = 0;
     for (i = 0; i < WM_MAX_WIDGETS; i++) widgets[i].used = 0;
-    for (i = 0; i < 4; i++) desktop_icons[i].loaded = 0;
+    for (i = 0; i < NUM_ICONS; i++) desktop_icons[i].loaded = 0;
     zcount = 0; focused_id = -1; pressed_btn = -1;
     button_handler = 0; sfx_handler = 0; last_sec = -1;
     drag_widget = -1; drag_mode = 0;
     menu_open = 0; menu_hover = -1; submenu_open = 0; submenu_hover = -1;
-    selected_icon = -1; in_redraw = 0;
+    for (int i = 0; i < NUM_ICONS; i++) icon_selected[i] = 0; in_redraw = 0;
     tb_hover_id = -1;
     desktop_color = CANVAS_BG; watermark_on = 1; taskbar_muted = 0;
     dlg_active = 0; dlg_cb = 0; dlg_on_ok = 0;

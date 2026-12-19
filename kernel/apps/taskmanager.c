@@ -1,225 +1,275 @@
-#include "taskmanager.h"
 #include <graphics/wm.h>
+#include <graphics/font.h>
 #include <graphics/framebuffer.h>
 #include <lib/libstrat.h>
-
-/* External loop counters from main.c for CPU tracking */
-extern uint32_t kernel_total_loops;
-extern uint32_t kernel_idle_loops;
-extern volatile uint32_t pit_ticks;
+#include <mm/pmm.h>
 
 static int tm_win = -1;
-static void tm_close_cb(void) { tm_win = -1; }
-
 static int tm_list = -1;
 static int tm_btn_end = -1;
 static int tm_btn_refresh = -1;
 
-/* Local cache of the WM's active windows */
-#define MAX_TM_WIN 32
-static int tm_ids[MAX_TM_WIN];
-static char tm_titles[MAX_TM_WIN][24];
-static int tm_count = 0;
-
-/* CPU Graph State */
-#define CPU_GRAPH_W 120
-#define CPU_GRAPH_H 60
-#define CPU_HISTORY_LEN 60
-static uint8_t cpu_history[CPU_HISTORY_LEN];
+/* ==========================================
+ * CPU TELEMETRY ENGINE
+ * ========================================== */
+#define CPU_HISTORY_SIZE 60
+static uint8_t cpu_history[CPU_HISTORY_SIZE];
 static int cpu_history_idx = 0;
+static int tm_cpu_usage = 0;
 static uint32_t last_total_loops = 0;
 static uint32_t last_idle_loops = 0;
-static uint32_t last_cpu_tick = 0;
 
-/* Memory State */
-#define TOTAL_RAM_MB 16
-static uint32_t used_ram_mb = 0;
+extern uint32_t kernel_total_loops;
+extern uint32_t kernel_idle_loops;
 
-static void tm_refresh(void) {
-    if (tm_list < 0) return;
+void taskmanager_tick(void) {
+    if (!wm_window_alive(tm_win)) return;
     
-    /* Pull the live data from the Window Manager */
-    tm_count = wm_get_window_list(tm_ids, tm_titles, MAX_TM_WIN);
+    uint32_t cur_total = kernel_total_loops;
+    uint32_t cur_idle = kernel_idle_loops;
     
-    for (int i = 0; i < tm_count; i++) {
-        wm_listbox_set(tm_list, i, tm_titles[i]);
+    uint32_t delta_total = cur_total - last_total_loops;
+    uint32_t delta_idle = cur_idle - last_idle_loops;
+    
+    if (delta_total > 0) {
+        tm_cpu_usage = 100 - (int)((uint64_t)delta_idle * 100 / delta_total);
+        if (tm_cpu_usage < 0) tm_cpu_usage = 0;
+        if (tm_cpu_usage > 100) tm_cpu_usage = 100;
+    } else {
+        tm_cpu_usage = 0;
     }
-    wm_listbox_set_count(tm_list, tm_count);
     
-    /* Estimate Memory Usage: 4MB Base OS + 1MB per active window */
-    used_ram_mb = 4 + (tm_count * 1);
-    if (used_ram_mb > TOTAL_RAM_MB) used_ram_mb = TOTAL_RAM_MB;
+    last_total_loops = cur_total;
+    last_idle_loops = cur_idle;
+    
+    cpu_history[cpu_history_idx] = (uint8_t)tm_cpu_usage;
+    cpu_history_idx = (cpu_history_idx + 1) % CPU_HISTORY_SIZE;
+    
+    wm_touch(tm_win);
+}
+
+static void tm_close_cb(void) {
+    tm_win = -1;
+    tm_list = -1;
+    tm_btn_end = -1;
+    tm_btn_refresh = -1;
+}
+
+extern int wm_get_window_list(int *ids, char titles[][24], int max);
+extern void wm_close(int id);
+
+static void tm_refresh_list(void) {
+    int ids[32];
+    char titles[32][24];
+    int count = wm_get_window_list(ids, titles, 32);
+    wm_listbox_set_count(tm_list, 0);
+    for (int i = 0; i < count; i++) {
+        wm_listbox_set(tm_list, i, titles[i]);
+    }
+    wm_listbox_set_count(tm_list, count);
+    wm_touch(tm_win);
+}
+
+/* Simple Integer to String Helper */
+static void int_to_str(uint32_t v, char *buf) {
+    char tmp[12];
+    int i = 0, n = 0;
+    if (v == 0) buf[n++] = '0';
+    while (v) { tmp[i++] = (char)('0' + v % 10); v /= 10; }
+    while (i) buf[n++] = tmp[--i];
+    buf[n] = 0;
 }
 
 static void tm_paint(int win, int x, int y, int w, int h) {
-    (void)win; (void)w; (void)h;
+    (void)win;
     wm_fill_rect(x, y, w, h, FB_LIGHT_GREY);
-    
-    /* 1. Applications Section */
-    wm_draw_text(x + 8, y + 8, "Active Applications:", FB_BLACK);
-    wm_fill_rect(x + 8, y + 20, w - 16, 1, FB_DARK_GREY);
-    wm_fill_rect(x + 8, y + 21, w - 16, 1, FB_WHITE);
-    
-    /* 2. CPU Usage Section */
-    int cpu_y = y + 190;
-    wm_draw_text(x + 8, cpu_y, "CPU Usage:", FB_BLACK);
-    int graph_x = x + 8;
-    int graph_y = cpu_y + 12;
-    
-    /* Sunken bevel for graph */
-    wm_fill_rect(graph_x, graph_y, CPU_GRAPH_W + 4, CPU_GRAPH_H + 4, FB_DARK_GREY);
-    wm_fill_rect(graph_x + 1, graph_y + 1, CPU_GRAPH_W + 2, CPU_GRAPH_H + 2, FB_BLACK);
-    wm_fill_rect(graph_x + 2, graph_y + 2, CPU_GRAPH_W, CPU_GRAPH_H, FB_BLACK);
-    
-    /* Draw Grid */
-    for (int i = 0; i < CPU_GRAPH_W; i += 10) {
-        wm_fill_rect(graph_x + 2 + i, graph_y + 2, 1, CPU_GRAPH_H, FB_DARK_GREY);
-    }
-    for (int i = 0; i < CPU_GRAPH_H; i += 10) {
-        wm_fill_rect(graph_x + 2, graph_y + 2 + i, CPU_GRAPH_W, 1, FB_DARK_GREY);
-    }
-    
-    /* Draw Line Graph */
-    for (int i = 1; i < CPU_HISTORY_LEN; i++) {
-        int idx1 = (cpu_history_idx + i) % CPU_HISTORY_LEN;
-        int idx2 = (cpu_history_idx + i + 1) % CPU_HISTORY_LEN;
-        int v1 = cpu_history[idx1];
-        int v2 = cpu_history[idx2];
-        
-        int x1 = graph_x + 2 + (i * CPU_GRAPH_W / CPU_HISTORY_LEN);
-        int y1 = graph_y + 2 + CPU_GRAPH_H - (v1 * CPU_GRAPH_H / 100);
-        int x2 = graph_x + 2 + ((i + 1) * CPU_GRAPH_W / CPU_HISTORY_LEN);
-        int y2 = graph_y + 2 + CPU_GRAPH_H - (v2 * CPU_GRAPH_H / 100);
-        
-        /* Simple line drawing */
-        int dx = x2 - x1;
-        int dy = y2 - y1;
-        int steps = dx; 
-        if (steps <= 0) steps = 1;
-        for (int s = 0; s <= steps; s++) {
-            int px = x1 + (dx * s / steps);
-            int py = y1 + (dy * s / steps);
-            wm_fill_rect(px, py, 1, 1, FB_LIGHT_GREEN);
-        }
-    }
-    
-    /* CPU % Text */
-    char cpu_txt[16];
-    int cpu_pct = cpu_history[(cpu_history_idx + CPU_HISTORY_LEN - 1) % CPU_HISTORY_LEN];
-    int p = 0;
-    if (cpu_pct >= 100) { cpu_txt[p++] = '1'; cpu_txt[p++] = '0'; cpu_txt[p++] = '0'; }
-    else {
-        if (cpu_pct >= 10) cpu_txt[p++] = '0' + (cpu_pct / 10);
-        cpu_txt[p++] = '0' + (cpu_pct % 10);
-    }
-    cpu_txt[p++] = '%';
-    cpu_txt[p] = 0;
-    wm_draw_text(graph_x + CPU_GRAPH_W + 12, graph_y + 20, cpu_txt, FB_BLACK);
 
-    /* 3. Memory Usage Section */
-    int mem_y = graph_y + CPU_GRAPH_H + 16;
-    wm_draw_text(x + 8, mem_y, "Physical Memory:", FB_BLACK);
+    /* --- CPU USAGE SECTION --- */
+    int cpu_y = y + h - 175;
     
-    char mem_txt[32];
-    p = 0;
-    const char *s = "Used: "; while(*s && p < 20) mem_txt[p++] = *s++;
-    if (used_ram_mb >= 10) mem_txt[p++] = '0' + (used_ram_mb / 10);
-    mem_txt[p++] = '0' + (used_ram_mb % 10);
-    s = " MB / 16 MB"; while(*s && p < 30) mem_txt[p++] = *s++;
-    mem_txt[p] = 0;
-    wm_draw_text(x + 8, mem_y + 12, mem_txt, FB_BLACK);
+    /* Etched Separator */
+    wm_fill_rect(x + 8, cpu_y, w - 16, 1, FB_DARK_GREY);
+    wm_fill_rect(x + 8, cpu_y + 1, w - 16, 1, FB_WHITE);
     
-    /* Memory Progress Bar */
-    int bar_x = x + 8;
-    int bar_y = mem_y + 26;
-    int bar_w = w - 16;
-    int bar_h = 16;
+    wm_draw_text(x + 12, cpu_y + 8, "CPU Usage:", FB_BLACK);
     
+    char cpu_str[16];
+    int_to_str(tm_cpu_usage, cpu_str);
+    int len = 0; while(cpu_str[len]) len++;
+    cpu_str[len++] = '%'; cpu_str[len] = 0;
+    wm_draw_text(x + 80, cpu_y + 8, cpu_str, FB_BLACK);
+
+    /* Graph Box */
+    int graph_x = x + 12;
+    int graph_y = cpu_y + 24;
+    int graph_w = w - 24;
+    int graph_h = 50;
+    
+    /* Black Background */
+    wm_fill_rect(graph_x, graph_y, graph_w, graph_h, FB_BLACK);
+    
+    /* Grid Lines */
+    for (int i = 1; i < 4; i++) {
+        int gy = graph_y + (graph_h * i) / 4;
+        wm_fill_rect(graph_x, gy, graph_w, 1, FB_DARK_GREY);
+    }
+    for (int i = 1; i < 10; i++) {
+        int gx = graph_x + (graph_w * i) / 10;
+        wm_fill_rect(gx, graph_y, 1, graph_h, FB_DARK_GREY);
+    }
+    
+    /* Plot History (2px thick continuous line) */
+    int prev_py = -1;
+    for (int i = 0; i < CPU_HISTORY_SIZE; i++) {
+        int idx = (cpu_history_idx + i) % CPU_HISTORY_SIZE;
+        int val = cpu_history[idx];
+        int px = graph_x + 1 + (i * (graph_w - 2)) / (CPU_HISTORY_SIZE - 1);
+        int py = graph_y + graph_h - 2 - (val * (graph_h - 4)) / 100;
+        
+        if (prev_py != -1) {
+            int start_y = (prev_py < py) ? prev_py : py;
+            int end_y = (prev_py > py) ? prev_py : py;
+            for (int ly = start_y; ly <= end_y; ly++) {
+                wm_fill_rect(px, ly, 1, 1, FB_LIGHT_GREEN);
+                if (px + 1 < graph_x + graph_w - 1) wm_fill_rect(px + 1, ly, 1, 1, FB_LIGHT_GREEN);
+            }
+        }
+        prev_py = py;
+    }
+    
+    /* Sunken Bevel Border */
+    wm_fill_rect(graph_x, graph_y, graph_w, 1, FB_DARK_GREY);
+    wm_fill_rect(graph_x, graph_y, 1, graph_h, FB_DARK_GREY);
+    wm_fill_rect(graph_x, graph_y + graph_h - 1, graph_w, 1, FB_WHITE);
+    wm_fill_rect(graph_x + graph_w - 1, graph_y, 1, graph_h, FB_WHITE);
+
+    /* --- MEMORY USAGE SECTION --- */
+    int mem_y = y + h - 85;
+    
+    /* Etched Separator */
+    wm_fill_rect(x + 8, mem_y, w - 16, 1, FB_DARK_GREY);
+    wm_fill_rect(x + 8, mem_y + 1, w - 16, 1, FB_WHITE);
+    
+    uint32_t total_pages = pmm_get_total_pages();
+    uint32_t free_pages = pmm_get_free_pages();
+    uint32_t used_pages = (total_pages > free_pages) ? (total_pages - free_pages) : 0;
+    
+    /* Assuming 4KB pages */
+    uint32_t total_mb = (total_pages * 4) / 1024;
+    uint32_t used_mb = (used_pages * 4) / 1024;
+    
+    char mem_str[64];
+    int p = 0;
+    const char *lbl = "Memory: ";
+    while(*lbl) mem_str[p++] = *lbl++;
+    
+    char tmp[12];
+    int_to_str(used_mb, tmp);
+    for(int i=0; tmp[i]; i++) mem_str[p++] = tmp[i];
+    
+    const char *mid = " MB / ";
+    while(*mid) mem_str[p++] = *mid++;
+    
+    int_to_str(total_mb, tmp);
+    for(int i=0; tmp[i]; i++) mem_str[p++] = tmp[i];
+    
+    const char *end = " MB";
+    while(*end) mem_str[p++] = *end++;
+    mem_str[p] = 0;
+    
+    wm_draw_text(x + 12, mem_y + 8, mem_str, FB_BLACK);
+
+    /* --- PROGRESS BAR --- */
+    int bar_x = x + 12;
+    int bar_y = mem_y + 24;
+    int bar_w = w - 24;
+    int bar_h = 18;
+    
+    /* Sunken Bevel Track */
     wm_fill_rect(bar_x, bar_y, bar_w, bar_h, FB_WHITE);
     wm_fill_rect(bar_x, bar_y, bar_w, 1, FB_DARK_GREY);
     wm_fill_rect(bar_x, bar_y, 1, bar_h, FB_DARK_GREY);
     wm_fill_rect(bar_x, bar_y + bar_h - 1, bar_w, 1, FB_WHITE);
     wm_fill_rect(bar_x + bar_w - 1, bar_y, 1, bar_h, FB_WHITE);
     
-    int fill_w = (used_ram_mb * (bar_w - 4)) / TOTAL_RAM_MB;
-    if (fill_w > 0) {
-        wm_fill_rect(bar_x + 2, bar_y + 2, fill_w, bar_h - 4, FB_BLUE);
+    /* Segmented Blue Fill (Classic Win9x Style) */
+    if (total_pages > 0) {
+        int fill_w = (int)((uint64_t)used_pages * (bar_w - 4) / total_pages);
+        if (fill_w > 0) {
+            int seg_w = 8;
+            for (int sx = 0; sx < fill_w; sx += seg_w + 2) {
+                int sw = (sx + seg_w > fill_w) ? (fill_w - sx) : seg_w;
+                wm_fill_rect(bar_x + 2 + sx, bar_y + 2, sw, bar_h - 4, FB_BLUE);
+            }
+        }
+    }
+    
+    /* Percentage Text Overlay */
+    uint32_t pct = (total_pages > 0) ? (used_pages * 100 / total_pages) : 0;
+    char pct_str[16];
+    int_to_str(pct, pct_str);
+    
+    /* EXORCISED: Renamed to 'plen' to avoid C99 redefinition collision */
+    int plen = 0; while(pct_str[plen]) plen++;
+    pct_str[plen++] = '%'; pct_str[plen] = 0;
+    
+    int tw = font_string_width(pct_str, font_get_default());
+    
+    /* Draw shadow for readability over the blue blocks */
+    wm_draw_text(bar_x + (bar_w - tw) / 2 + 1, bar_y + 4, pct_str, FB_WHITE);
+    wm_draw_text(bar_x + (bar_w - tw) / 2, bar_y + 3, pct_str, FB_BLACK);
+}
+
+static void tm_input(int win, int ev, int x, int y) {
+    (void)win;
+    if (ev == WM_EV_RESIZE) {
+        int new_cw = x; /* The new client width passed by wm_resize */
+        int new_ch = y; /* The new client height passed by wm_resize */
+        
+        /* Stretch the Listbox, leaving 180px at the bottom for graphs and buttons */
+        wm_widget_set_rect(tm_list, 8, 8, new_cw - 16, new_ch - 180);
+        
+        /* Pin the buttons to the bottom-right corner */
+        wm_widget_set_rect(tm_btn_refresh, new_cw - 176, new_ch - 30, 80, 22);
+        wm_widget_set_rect(tm_btn_end, new_cw - 90, new_ch - 30, 82, 22);
     }
 }
 
 void taskmanager_launch(void) {
-    if (wm_window_alive(tm_win)) { wm_focus(tm_win); return; }
-    
-    tm_win = wm_create_window("Task Manager", 180, 80, 280, 380);
+    if (wm_window_alive(tm_win)) {
+        wm_focus(tm_win);
+        return;
+    }
+    tm_win = wm_create_window("StratOS Task Manager", 150, 60, 300, 380);
     wm_set_close_handler(tm_win, tm_close_cb);
     wm_set_content_handler(tm_win, tm_paint);
+    wm_set_input_handler(tm_win, tm_input);
     
-    /* Listbox to hold the window titles */
-    tm_list = wm_add_listbox(tm_win, 8, 28, 264, 150, WM_ANCHOR_TL, 0);
+    tm_list = wm_add_listbox(tm_win, 8, 8, 284, 150, WM_ANCHOR_TL, 0);
+    tm_btn_refresh = wm_add_button(tm_win, 120, 166, 80, 22, "Refresh");
+    tm_btn_end = wm_add_button(tm_win, 204, 166, 88, 22, "End Task");
     
-    /* The Grim Reaper Buttons */
-    tm_btn_end = wm_add_button(tm_win, 8, 348, 120, 24, "End Task");
-    tm_btn_refresh = wm_add_button(tm_win, 136, 348, 136, 24, "Refresh List");
-    
-    tm_refresh();
-    
-    /* Initialize CPU history */
-    for (int i = 0; i < CPU_HISTORY_LEN; i++) cpu_history[i] = 0;
-    last_total_loops = kernel_total_loops;
-    last_idle_loops = kernel_idle_loops;
-    last_cpu_tick = pit_ticks;
-}
-
-void taskmanager_tick(void) {
-    if (!wm_window_alive(tm_win)) return;
-    
-    /* Update CPU Graph every 10 PIT ticks (approx 100ms) */
-    uint32_t now = pit_ticks;
-    if (now - last_cpu_tick >= 10) {
-        uint32_t dt = kernel_total_loops - last_total_loops;
-        uint32_t di = kernel_idle_loops - last_idle_loops;
-        int pct = 0;
-        if (dt > 0) {
-            pct = 100 - ((di * 100) / dt);
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
-        }
-        
-        cpu_history[cpu_history_idx] = (uint8_t)pct;
-        cpu_history_idx = (cpu_history_idx + 1) % CPU_HISTORY_LEN;
-        
-        last_total_loops = kernel_total_loops;
-        last_idle_loops = kernel_idle_loops;
-        last_cpu_tick = now;
-        
-        wm_touch(tm_win);
-    }
+    tm_refresh_list();
 }
 
 int taskmanager_handle_button(int id) {
-    if (!wm_window_alive(tm_win)) return 0;
-    
+    if (tm_win < 0) return 0;
     if (id == tm_btn_refresh) {
-        tm_refresh();
+        tm_refresh_list();
         return 1;
     }
-    
     if (id == tm_btn_end) {
         int sel = wm_listbox_sel(tm_list);
-        if (sel >= 0 && sel < tm_count) {
-            int target_id = tm_ids[sel];
-            
-            if (target_id == tm_win) {
-                wm_popup_adv("Task Manager", "You cannot end the Task Manager from itself.", DLG_ICON_WARN, DLG_BTN_OK, 0);
-            } else {
-                wm_close(target_id);
-                tm_refresh();
+        if (sel >= 0) {
+            int ids[32];
+            char titles[32][24];
+            int count = wm_get_window_list(ids, titles, 32);
+            if (sel < count) {
+                wm_close(ids[sel]);
+                tm_refresh_list();
             }
-        } else {
-            wm_popup_adv("Task Manager", "Please select an application to end.", DLG_ICON_INFO, DLG_BTN_OK, 0);
         }
         return 1;
     }
-    
     return 0;
 }

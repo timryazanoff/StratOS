@@ -1,5 +1,6 @@
 #include "cpl_sounds.h"
 #include <drivers/opl3.h>
+#include <drivers/opl3_seq.h>
 #include <graphics/wm.h>
 #include <graphics/framebuffer.h>
 
@@ -38,16 +39,28 @@ static void snd_paint(int win, int x, int y, int w, int h) {
  * Probes the silicon and reports Pass/Fail
  * ========================================== */
 int cpl_sounds_handle_button(int id) {
-    if (id == btn_test_fm) {
-        /* Ping the OPL3 Timer 1 trick to see if the chip is actually there */
-        if (opl3_detect() == 0) {
-            opl3_init();
-            opl3_test_chime();
-            wm_popup_adv("FM Synthesizer", "OPL3 chip detected! Test chime played successfully.", DLG_ICON_INFO, DLG_BTN_OK, 0);
+    if (id == btn_test_fm) { /* Replace with your actual button ID variable */
+    /* 1. Check if the OPL3 chip is present on the ISA/PCI bus */
+    if (opl3_detect() == 0) {
+        opl3_seq_init();
+        
+        /* 2. Play a quick C-Major chord (MIDI notes 60, 64, 67) */
+        opl3_seq_note_on(60, 127);
+        opl3_seq_note_on(64, 127);
+        opl3_seq_note_on(67, 127);
+        
+        /* 3. Simple delay loop to let the chord ring out */
+        for (volatile uint32_t i = 0; i < 50000000; i++) {}
+        
+        /* 4. Release the keys */
+        opl3_seq_note_off(60);
+        opl3_seq_note_off(64);
+        opl3_seq_note_off(67);
         } else {
-            wm_popup_adv("FM Synthesizer", "OPL3 chip not found. FM synthesis is unavailable.", DLG_ICON_ERR, DLG_BTN_OK, 0);
+            /* Fallback dialog if the hypervisor/hardware lacks OPL3 */
+            wm_popup_adv("FM Synth", "OPL3 chip not detected.", DLG_ICON_WARN, DLG_BTN_OK, 0);
         }
-        return 1; /* Handled */
+        return 1; /* CRITICAL: Tell the main.c router we handled it! */
     }
     return 0; /* Not our button */
 }
@@ -61,7 +74,7 @@ void cpl_sounds_launch(void) {
     wm_set_content_handler(snd_win, snd_paint);
     
     /* Checkbox moved up slightly to sit right under the separator */
-    snd_chk_sfx = wm_add_checkbox(snd_win, 10, 30, "Enable System Sounds", WM_ANCHOR_TL, snd_widget_handler);
+    snd_chk_sfx = wm_add_checkbox(snd_win, 10, 50, "Enable System Sounds", WM_ANCHOR_TL, snd_widget_handler);
     wm_widget_set_checked(snd_chk_sfx, settings_get_sfx());
     
     /* Button pushed to the bottom */

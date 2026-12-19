@@ -15,5 +15,6 @@ void notepad_paste(const char *text);
 void notepad_load(const char *name);
 void notepad_save_as(const char *name);
 int  notepad_escape(void);
+int notepad_is_dirty(void);
 
 #endif /* RIGA_APP_NOTEPAD_H */

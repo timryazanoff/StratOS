@@ -106,3 +106,57 @@ int ata_read_sectors(uint32_t lba, uint32_t count, void *buffer)
 
     return 0;
 }
+
+/* ==========================================
+ * ATA PIO WRITE ENGINE (BULLETPROOF)
+ * Bypasses header naming collisions by using 
+ * raw hex I/O ports for the Primary ATA bus.
+ * ========================================== */
+int ata_write_sectors(uint32_t lba, uint32_t count, const void *buffer) {
+    const uint16_t *buf = (const uint16_t *)buffer;
+    
+    /* Raw Port & Status Definitions (Base 0x1F0) */
+    uint16_t IO_BASE = 0x1F0;
+    uint8_t SR_BSY = 0x80;
+    uint8_t SR_DRQ = 0x08;
+    uint8_t SR_ERR = 0x01;
+    uint32_t i;
+    int j, timeout;
+    uint8_t status;
+    
+    /* 1. Wait for BSY to clear */
+    while (inb(IO_BASE + 7) & SR_BSY);
+    
+    /* 2. Setup LBA and Sector Count */
+    outb(IO_BASE + 2, count);
+    outb(IO_BASE + 3, (uint8_t)lba);
+    outb(IO_BASE + 4, (uint8_t)(lba >> 8));
+    outb(IO_BASE + 5, (uint8_t)(lba >> 16));
+    outb(IO_BASE + 6, 0xE0 | ((lba >> 24) & 0x0F)); /* LBA mode, Master */
+    
+    /* 3. Send Write Command (0x30) */
+    outb(IO_BASE + 7, 0x30);
+    
+    /* 4. Write the data sector by sector */
+    for (i = 0; i < count; i++) {
+        /* Wait for DRQ (Data Request) */
+        timeout = 100000;
+        while (timeout--) {
+            status = inb(IO_BASE + 7);
+            if (status & SR_ERR) return -1;
+            if (status & SR_DRQ) break;
+        }
+        if (timeout <= 0) return -1;
+        
+        /* Write 256 words (512 bytes) */
+        for (j = 0; j < 256; j++) {
+            outw(IO_BASE + 0, buf[i * 256 + j]);
+        }
+    }
+    
+    /* 5. Flush the drive cache to ensure data hits the platter */
+    outb(IO_BASE + 7, 0xE7); 
+    while (inb(IO_BASE + 7) & SR_BSY);
+    
+    return 0;
+}

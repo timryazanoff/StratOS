@@ -3,6 +3,7 @@
 #include <graphics/framebuffer.h>
 #include <graphics/font.h>
 #include <fs/pen.h>
+#include <fs/vfs.h>
 #include <lib/libstrat.h>
 
 /* Fallback declarations in case sb16.h hasn't been updated yet */

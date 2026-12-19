@@ -328,7 +328,7 @@ void minesweeper_launch(void)
     
     ms_init();
     
-    ms_win = wm_create_window("MINESWEEPER", 200, 100, 160, 190);
+    ms_win = wm_create_window("Minesweeper", 200, 100, 160, 190);
     wm_set_content_handler(ms_win, ms_paint);
     wm_set_input_handler(ms_win, ms_input);
     wm_touch(ms_win);

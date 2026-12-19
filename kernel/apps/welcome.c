@@ -2,6 +2,7 @@
 #include <graphics/wm.h>
 #include <graphics/framebuffer.h>
 #include <fs/pen.h>
+#include <fs/vfs.h>
 #include <lib/libstrat.h>
 
 extern void writepad_launch(void);
@@ -22,7 +23,7 @@ static int dont_show = 0;
 
 static void load_welcome_pref(void) {
     uint8_t buf[1];
-    if (pen_read_file("SYSTEM/WELCOME.CFG", buf, 1) == 1) {
+    if (vfs_read_file("SYSTEM/WELCOME.CFG", buf, 1) == 1) {
         dont_show = buf[0];
     }
 }
@@ -55,7 +56,7 @@ static void welcome_paint(int win, int x, int y, int w, int h) {
     wm_fill_rect(x + w - 11, notice_y, 1, notice_h, FB_WHITE);
     
     wm_draw_text(x + 18, notice_y + 8, "NOTE: This is a pre-release version.", FB_RED);
-    wm_draw_text(x + 18, notice_y + 20, "The show must go on. Freddie forever.", FB_DARK_GREY);
+    wm_draw_text(x + 18, notice_y + 20, "You're using StratOS! :-)", FB_DARK_GREY);
 }
 
 static void create_welcome_ui(void) {

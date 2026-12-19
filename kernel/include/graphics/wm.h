@@ -18,6 +18,7 @@
 #define WM_EV_DOWN  1
 #define WM_EV_UP    2
 #define WM_EV_MOVE  3
+#define WM_EV_RESIZE 99
 
 #define WM_SFX_OPEN   1
 #define WM_SFX_CLOSE  2
@@ -40,9 +41,16 @@ typedef enum {
     DLG_ICON_NONE, DLG_ICON_INFO, DLG_ICON_WARN, DLG_ICON_ERR, DLG_ICON_QUESTION
 } wm_dlg_icon_t;
 
-typedef enum { DLG_BTN_OK, DLG_BTN_OK_CANCEL, DLG_BTN_YES_NO } wm_dlg_buttons_t;
+typedef enum {
+    DLG_BTN_OK,
+    DLG_BTN_OK_CANCEL,
+    DLG_BTN_YES_NO,
+    DLG_BTN_YES_NO_CANCEL /* NEW: 3-Button Support */
+} wm_dlg_buttons_t;
 typedef enum { DLG_RES_OK, DLG_RES_CANCEL, DLG_RES_YES, DLG_RES_NO } wm_dlg_result_t;
 typedef void (*wm_dlg_callback_t)(wm_dlg_result_t result);
+
+void wm_tooltip_update(int x, int y, uint32_t current_ms);
 
 /* ========== Core ========== */
 void wm_init(void);
@@ -110,6 +118,7 @@ int  wm_widget_press(int x, int y);
 void wm_widget_move(int x, int y);
 void wm_widget_release(void);
 void wm_widget_set_value(int wid, int v);
+void wm_widget_set_rect(int wid, int x, int y, int w, int h);
 void wm_widget_set_checked(int wid, int v);
 void wm_listbox_set(int wid, int index, const char *text);
 void wm_listbox_set_count(int wid, int count);
@@ -147,6 +156,12 @@ int  wm_menu_click(int x, int y, int *item);
 int  wm_icon_at(int x, int y);
 int  wm_taskbar_at(int x, int y);
 int  wm_mute_at(int x, int y);
+/* Draws a PNG from the VFS with 1-bit transparency */
+void wm_draw_png(int x, int y, const char *vfs_path);
+void wm_set_busy(int busy);
+
+void wm_set_ghost_rect(int x, int y, int w, int h);
+void wm_clear_ghost_rect(void);
 
 /* ========== Hit testing ========== */
 int  wm_window_at(int x, int y);
@@ -183,6 +198,8 @@ void wm_about_open(void);
 void wm_about_close(void);
 int  wm_about_is_open(void);
 int  wm_about_ok_at(int x, int y);
+int wm_about_closebox_at(int x, int y);
+int wm_about_close_at(int x, int y);
 void wm_help_open(void);
 void wm_help_close(void);
 int  wm_help_is_open(void);
@@ -201,5 +218,13 @@ int  wm_ctx_click(int x, int y);
 void wm_set_icon_pos(int id, int x, int y);
 void wm_get_icon_pos(int id, int *x, int *y);
 int wm_get_icon_count(void);
+
+void wm_rubberband_tick(int x, int y, int buttons);
+void wm_clear_icon_selection(void);
+int wm_is_icon_selected(int idx);
+
+void wm_update_tray(void);
+
+int wm_showdesk_at(int x, int y);
 
 #endif /* RIGA_GFX_WM_H */

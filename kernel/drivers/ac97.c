@@ -31,18 +31,19 @@ static uint16_t mixer_base = 0;
 static uint16_t bm_base = 0;
 static int ac97_initialized = 0;
 
-/* 16KB DMA Buffer (Must be physically contiguous and aligned) */
+/* 16KB DMA Buffer (Must be physically contiguous and page-aligned) */
 #define AC97_BUF_SIZE 16384
 static uint8_t ac97_dma_buf[AC97_BUF_SIZE] __attribute__((aligned(4096)));
 
-/* Buffer Descriptor List (BDL) */
+/* Buffer Descriptor List (BDL) 
+ * AC'97 strictly requires the BDL to be aligned to a 16-byte boundary. */
 typedef struct {
     uint32_t address;
     uint16_t length;  /* Length in 16-bit stereo frames */
     uint16_t control;
 } __attribute__((packed)) ac97_bdl_entry_t;
 
-static ac97_bdl_entry_t ac97_bdl[2] __attribute__((aligned(8)));
+static ac97_bdl_entry_t ac97_bdl[2] __attribute__((aligned(16)));
 
 static void ac97_delay(uint32_t ms) {
     volatile uint32_t i;
@@ -60,16 +61,23 @@ int ac97_init(void) {
     /* Read Base Address Registers (BARs) */
     uint32_t bar0 = pci_read_config(dev->bus, dev->device, dev->function, 0x10);
     uint32_t bar1 = pci_read_config(dev->bus, dev->device, dev->function, 0x14);
-    
+
     /* Mask out the I/O space flags (lower 2 bits) */
     mixer_base = (uint16_t)(bar0 & 0xFFFC);
     bm_base = (uint16_t)(bar1 & 0xFFFC);
 
     if (mixer_base == 0 || bm_base == 0) return -1;
 
-    /* Enable PCI Bus Mastering and I/O Space Access */
+    /* ==========================================
+     * DRAGON SLAYER: UNLOCK PCI BUS MASTERING
+     * ========================================== */
+    /* Read PCI Command Register (Offset 0x04) */
     uint32_t cmd = pci_read_config(dev->bus, dev->device, dev->function, 0x04);
-    cmd |= 0x05; /* Bit 0: I/O Space, Bit 2: Bus Master */
+    
+    /* Set Bit 0 (I/O Space Enable) and Bit 2 (Bus Master Enable) */
+    cmd |= 0x05; 
+    
+    /* Write back. The DMA cage is now open. */
     pci_write_config(dev->bus, dev->device, dev->function, 0x04, cmd);
 
     /* 1. Cold Reset the Bus Master (Global Control Register at bm_base + 0x2C) */
@@ -83,8 +91,8 @@ int ac97_init(void) {
     ac97_delay(50);
 
     /* 3. Unmute Master (0x02) and PCM Out (0x18) Volumes */
-    outw(mixer_base + 0x02, 0x0000); 
-    outw(mixer_base + 0x18, 0x0000); 
+    outw(mixer_base + 0x02, 0x0000);
+    outw(mixer_base + 0x18, 0x0000);
 
     /* 4. Enable Variable Rate Audio (VRA) */
     uint16_t ext_status = inw(mixer_base + 0x2A);
@@ -95,7 +103,7 @@ int ac97_init(void) {
     outw(mixer_base + 0x2C, 48000);
 
     ac97_initialized = 1;
-    gfx_write_string("AC97: PCI Audio Initialized.\n");
+    gfx_write_string("AC97: PCI Audio Initialized & Bus Master Unlocked.\n");
     return 0;
 }
 
@@ -106,26 +114,29 @@ void ac97_play_pcm(const int16_t *buffer, uint32_t frames, uint32_t sample_rate)
     if (!ac97_initialized) return;
 
     /* Stop any current playback (PCM Out Control Register at bm_base + 0x1B) */
-    outb(bm_base + 0x1B, 0x00); 
+    outb(bm_base + 0x1B, 0x00);
     ac97_delay(1);
 
     /* Update Sample Rate */
     outw(mixer_base + 0x2C, (uint16_t)sample_rate);
 
     /* Calculate bytes to copy (16-bit Stereo = 4 bytes per frame) */
-    uint32_t bytes_to_copy = frames * 4; 
+    uint32_t bytes_to_copy = frames * 4;
     if (bytes_to_copy > AC97_BUF_SIZE) {
         bytes_to_copy = AC97_BUF_SIZE;
         frames = AC97_BUF_SIZE / 4;
     }
-    
+
     /* Copy PCM data to the contiguous DMA buffer */
     for (uint32_t i = 0; i < bytes_to_copy; i++) {
         ac97_dma_buf[i] = ((uint8_t*)buffer)[i];
     }
 
     /* Setup the Buffer Descriptor List (BDL) */
-    ac97_bdl[0].address = (uint32_t)ac97_dma_buf;
+    /* Note: This assumes a 1:1 Virtual-to-Physical memory mapping. 
+       If you implement a Higher-Half Kernel later, you will need a 
+       virt_to_phys() macro here. */
+    ac97_bdl[0].address = (uint32_t)ac97_dma_buf; 
     ac97_bdl[0].length = (uint16_t)frames;
     ac97_bdl[0].control = 0x0000; 
 
@@ -133,17 +144,17 @@ void ac97_play_pcm(const int16_t *buffer, uint32_t frames, uint32_t sample_rate)
     outl(bm_base + 0x10, (uint32_t)ac97_bdl); /* 0x10: BDL Base Address */
     outb(bm_base + 0x14, 0);                  /* 0x14: Current Index Value (CIV) */
     outb(bm_base + 0x15, 0);                  /* 0x15: Last Valid Index (LVI) */
-    
+
     /* Clear Status Bits (Write 1 to clear) */
     outw(bm_base + 0x16, 0x001E);
 
     /* Start DMA (Control Register at 0x1B, Bit 0 = Run/Pause) */
-    outb(bm_base + 0x1B, 0x01); 
+    outb(bm_base + 0x1B, 0x01);
 }
 
 void ac97_stop(void) {
     if (!ac97_initialized) return;
-    outb(bm_base + 0x1B, 0x00); 
+    outb(bm_base + 0x1B, 0x00);
     outw(bm_base + 0x16, 0x001E);
 }
 
@@ -156,7 +167,7 @@ void ac97_tick(void) {
  * ========================================== */
 void ac97_play_boot_chime(void) {
     /* 0.1 seconds of 48kHz Stereo Audio (4800 frames = 9600 int16_t elements) */
-    static int16_t chime_buf[9600]; 
+    static int16_t chime_buf[9600];
     for (int i = 0; i < 4800; i++) {
         /* Generate a C-Major chord approximation using triangle waves */
         int t1 = i % 109; /* ~440Hz (A4) */
@@ -171,10 +182,10 @@ void ac97_play_boot_chime(void) {
         int16_t sample = (int16_t)((wave1 + wave2 + wave3) / 3);
         
         /* Duplicate to Left and Right channels (Stereo) */
-        chime_buf[i * 2] = sample; 
-        chime_buf[i * 2 + 1] = sample; 
+        chime_buf[i * 2] = sample;
+        chime_buf[i * 2 + 1] = sample;
     }
-    ac97_play_pcm(chime_buf, 4800, 48000); 
+    ac97_play_pcm(chime_buf, 4800, 48000);
 }
 
 void ac97_set_master_volume(uint8_t percent) {

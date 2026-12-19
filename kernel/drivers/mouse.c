@@ -1,6 +1,7 @@
 #include <drivers/mouse.h>
 #include <arch/x86/pic.h>
 #include <graphics/framebuffer.h>
+#include <hal/input.h>
 
 /* From mouse_entry.asm */
 extern void mouse_entry(void);
@@ -58,6 +59,7 @@ static void mouse_cmd(uint8_t val)
 /* ---------- Cursor sprites: 10x10, four hands ---------- */
 #define CUR_W 10
 #define CUR_H 10
+
 static const char *cursor_maps[4][CUR_H] = {
     {   /* ARROW */
         "B.........", "BB........", "BWB.......", "BWWB......", "BWWWB.....",
@@ -80,6 +82,7 @@ static const char *cursor_maps[4][CUR_H] = {
 static int cur_kind = MOUSE_ARROW;
 static int cur_x = 0, cur_y = 0, cur_saved = 0;
 static uint8_t bg_buf[CUR_W * CUR_H];
+
 static volatile int mouse_x = 320;
 static volatile int mouse_y = 240;
 static volatile int mouse_buttons = 0;
@@ -104,12 +107,14 @@ static void cursor_draw(int x, int y)
     int r, c;
     uint8_t fill = (mouse_buttons & 1) ? FB_YELLOW : FB_WHITE;
     const char *const *map = cursor_maps[cur_kind];
+    
     for (r = 0; r < CUR_H; r++) {
         for (c = 0; c < CUR_W; c++) {
             bg_buf[r * CUR_W + c] = fb_get_pixel(x + c, y + r);
         }
     }
     cur_saved = 1;
+    
     for (r = 0; r < CUR_H; r++) {
         for (c = 0; c < CUR_W; c++) {
             char p = map[r][c];
@@ -152,25 +157,25 @@ static void mouse_decode_byte(uint8_t b)
     packet[cycle] = b;
     cycle++;
     
-    if (cycle == 1 && !(packet[0] & 0x08)) { 
-        cycle = 0; 
-        return; 
+    if (cycle == 1 && !(packet[0] & 0x08)) {
+        cycle = 0;
+        return;
     }
     
     if (cycle == mouse_packet_size) {
         cycle = 0;
-        dx = packet[1]; 
+        dx = packet[1];
         dy = packet[2];
         if (packet[0] & 0x10) dx -= 256;
         if (packet[0] & 0x20) dy -= 256;
-        
         dz = 0;
+        
         if (mouse_has_wheel) {
             int8_t z = packet[3] & 0x0F;
             if (z & 0x08) z -= 16; /* Sign extend 4-bit Z */
             dz = z;
         }
-
+        
         if (!(packet[0] & 0xC0)) {
             mouse_x += dx;
             mouse_y -= dy;
@@ -181,6 +186,23 @@ static void mouse_decode_byte(uint8_t b)
             mouse_buttons = packet[0] & 0x07;
             if (dz != 0) mouse_wheel_delta += dz;
             mouse_dirty = 1;
+
+            /* ==========================================
+             * INPUT HAL BRIDGE
+             * Push mouse state to the unified event bus
+             * ========================================== */
+            input_event_t hal_ev;
+            hal_ev.type = INPUT_EVENT_MOUSE_MOVE;
+            hal_ev.data.mouse.x = mouse_x;
+            hal_ev.data.mouse.y = mouse_y;
+            hal_ev.data.mouse.buttons = mouse_buttons;
+            hal_input_push_event(&hal_ev);
+
+            if (dz != 0) {
+                hal_ev.type = INPUT_EVENT_MOUSE_WHEEL;
+                hal_ev.data.wheel.delta = dz;
+                hal_input_push_event(&hal_ev);
+            }
         }
     }
 }
@@ -213,17 +235,17 @@ void mouse_init(void)
     idt_ptr_t idtr;
     idt_gate_t *gate;
     uint8_t id;
-
+    
     kbc_cmd(0xA8);
     kbc_cmd(0x20);
     uint8_t cmd = kbc_read();
     cmd |= 0x02;
     kbc_cmd(0x60);
     kbc_data(cmd);
-
+    
     mouse_cmd(0xF6); kbc_wait_output(); (void)kbc_read();
     mouse_cmd(0xF4); kbc_wait_output(); (void)kbc_read();
-
+    
     /* Intellimouse Wheel Handshake (200-100-80) */
     mouse_cmd(0xF3); kbc_wait_output(); (void)kbc_read();
     mouse_cmd(200);  kbc_wait_output(); (void)kbc_read();
@@ -238,16 +260,18 @@ void mouse_init(void)
         mouse_has_wheel = 1;
         mouse_packet_size = 4;
     }
-
+    
     __asm__ volatile("sidt %0" : "=m"(idtr));
     gate = (idt_gate_t *)idtr.base + 0x2C;
+    
     gate->offset_low  = (uint16_t)((uint32_t)mouse_entry & 0xFFFF);
     gate->selector    = 0x08;
     gate->zero        = 0;
     gate->type_attr   = 0x8E;
     gate->offset_high = (uint16_t)(((uint32_t)mouse_entry >> 16) & 0xFFFF);
+    
     pic_unmask(12);
-
+    
     cur_kind = MOUSE_ARROW;
     mouse_x = FB_WIDTH / 2;
     mouse_y = FB_HEIGHT / 2;
@@ -259,6 +283,7 @@ int mouse_poll(int *x, int *y, int *buttons)
 {
     int mx, my, mb;
     int oldx, oldy;
+    
     if (!mouse_dirty) return 0;
     
     __asm__ volatile("cli");

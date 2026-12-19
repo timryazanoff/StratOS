@@ -4,6 +4,7 @@
 #include <graphics/framebuffer.h>
 #include <lib/libstrat.h>
 #include <fs/pen.h>
+#include <fs/vfs.h>
 #include <mm/heap.h>
 
 #define WP_MENU_H    16
@@ -231,8 +232,9 @@ static void wp_paint(int win, int x, int y, int w, int h) {
     int paper_y = y + WP_MENU_H + WP_TOOLBAR_H + WP_TEXT_PAD;
     int paper_h = h - WP_MENU_H - WP_TOOLBAR_H - WP_TEXT_PAD - WP_STATUS_H;
     int paper_w = w - WP_SB_W;
+
+    /* Pristine white canvas. Margin guide removed for RC polish. */
     wm_fill_rect(x, paper_y, paper_w, paper_h, FB_WHITE);
-    wm_fill_rect(x + 40, paper_y, 1, paper_h, FB_LIGHT_GREY);
 
     int sb_x = x + paper_w;
     int sb_y = paper_y;
@@ -613,11 +615,15 @@ void writepad_paste(const char *text) {
 }
 
 void writepad_save(const char *filename) {
-    pen_write_file(filename, (uint8_t*)wp_doc, wp_doc_len * sizeof(wp_char_t));
+    vfs_write_file(filename, (uint8_t*)wp_doc, wp_doc_len * sizeof(wp_char_t));
     wm_popup_adv("WritePad", "Document saved to disk.", DLG_ICON_INFO, DLG_BTN_OK, 0);
 }
 
 void writepad_load(const char *filename) {
+    /* THE MISSING LINK: Ensure the WritePad window is actually forged */
+    writepad_launch(); 
+    if (!wm_window_alive(wp_win)) return;
+
     int l = 0;
     while (filename[l]) l++;
     if (l > 4 && filename[l-4] == '.' &&
@@ -627,7 +633,7 @@ void writepad_load(const char *filename) {
         wm_popup_adv("WritePad", "Use Notepad to open .TXT files.", DLG_ICON_WARN, DLG_BTN_OK, 0);
         return;
     }
-    int n = pen_read_file(filename, (uint8_t*)wp_doc, 4095 * sizeof(wp_char_t));
+    int n = vfs_read_file(filename, (uint8_t*)wp_doc, 4095 * sizeof(wp_char_t));
     if (n > 0) {
         wp_doc_len = n / sizeof(wp_char_t);
         wp_cursor = wp_doc_len;
@@ -645,7 +651,7 @@ void writepad_launch(void) {
     if (!wp_font_loaded) {
         uint8_t *buf = (uint8_t*)kmalloc(512 * 1024);
         if (buf) {
-            int sz = pen_read_file("VERA.TTF", buf, 512 * 1024);
+            int sz = vfs_read_file("VERA.TTF", buf, 512 * 1024);
             if (sz > 0 && strat_ttf_init(&wp_font, buf, sz) == 0) wp_font_loaded = 1;
             else kfree(buf);
         }

@@ -18,4 +18,8 @@ void opl3_write(uint16_t reg, uint8_t val);
 /* The Loud, Unmistakable Test Chime */
 void opl3_test_chime(void);
 
+void opl3_play_raw(uint8_t *file_data, uint32_t file_size);
+void opl3_stop(void);
+void opl3_sequencer_tick(uint32_t delta_ms);
+
 #endif /* OPL3_H */

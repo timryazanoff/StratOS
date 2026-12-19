@@ -135,3 +135,72 @@ void opl3_test_chime(void) {
     opl3_delay_ms(400);
     opl3_write(0xB0 + ch, 0x00 | (5 << 2) | 0x01);
 }
+
+/* ==========================================
+ * THE OPL3 NON-BLOCKING SEQUENCER
+ * ========================================== */
+static uint8_t *opl_seq_data = 0;
+static uint32_t opl_seq_len = 0;
+static uint32_t opl_seq_pos = 0;
+static uint32_t opl_seq_delay = 0;
+static int opl_seq_active = 0;
+
+void opl3_play_raw(uint8_t *file_data, uint32_t file_size) {
+    opl3_reset(); /* Clear any lingering notes from the boot chime */
+    opl_seq_data = file_data;
+    opl_seq_len = file_size;
+    opl_seq_pos = 0;
+    opl_seq_delay = 0;
+    opl_seq_active = 1;
+}
+
+void opl3_stop(void) {
+    opl_seq_active = 0;
+    opl3_reset();
+}
+
+/* Called directly from the PIT IRQ0 handler */
+void opl3_sequencer_tick(uint32_t delta_ms) {
+    uint16_t next_delay;
+    uint8_t reg, val;
+
+    if (!opl_seq_active) return;
+
+    /* 1. Consume delta from pending delay */
+    if (opl_seq_delay > 0) {
+        if (opl_seq_delay > delta_ms) {
+            opl_seq_delay -= delta_ms;
+            return; /* Still waiting, exit immediately */
+        } else {
+            delta_ms -= opl_seq_delay;
+            opl_seq_delay = 0;
+        }
+    }
+
+    /* 2. Process commands as long as we have time remaining in this tick */
+    while (delta_ms > 0 && opl_seq_pos + 4 <= opl_seq_len) {
+        /* Parse RAW Chunk: [Delay: 2 bytes LE] [Reg: 1 byte] [Val: 1 byte] */
+        next_delay = (uint16_t)opl_seq_data[opl_seq_pos] | 
+                     ((uint16_t)opl_seq_data[opl_seq_pos + 1] << 8);
+        reg = opl_seq_data[opl_seq_pos + 2];
+        val = opl_seq_data[opl_seq_pos + 3];
+        opl_seq_pos += 4;
+
+        /* Poke the silicon */
+        opl3_write(reg, val);
+
+        /* 3. Queue the next delay */
+        if (next_delay > delta_ms) {
+            opl_seq_delay = next_delay - delta_ms;
+            return; /* Time's up for this tick, carry the rest to the next */
+        } else {
+            delta_ms -= next_delay;
+        }
+    }
+
+    /* 4. End of track reached */
+    if (opl_seq_pos + 4 > opl_seq_len) {
+        opl_seq_active = 0;
+        opl3_reset();
+    }
+}

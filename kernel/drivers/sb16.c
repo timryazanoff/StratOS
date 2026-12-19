@@ -456,6 +456,15 @@ static int parse_wav(uint8_t *buf, int size, wav_info_t *info) {
     return (fmt_found && data_found) ? 0 : -1;
 }
 
+/* ==========================================
+ * HAL & WAV PARSER BRIDGE
+ * Maps the expected sb16_play_pcm call to the 
+ * polyphonic sb16_play engine in this driver.
+ * ========================================== */
+void sb16_play_pcm(const uint8_t *pcm_data, uint32_t length, uint32_t rate) {
+    sb16_play(pcm_data, length, rate);
+}
+
 void sb16_play_wav(const char* filename) {
     sb16_cleanup(); 
     int n = pen_read_file(filename, wav_file_buf, WAV_BUF_SIZE);

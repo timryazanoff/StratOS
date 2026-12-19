@@ -66,6 +66,44 @@ typedef struct {
     int hs_x, hs_y, hs_w, hthumb_w, hthumb_x;
 } np_layout_t;
 
+/* ==========================================
+ * UNSAVED CHANGES GUARD & POISON PILL
+ * ========================================== */
+static void notepad_save_prompt_cb(wm_dlg_result_t res) {
+    if (res == DLG_RES_YES) {
+        if (np_has_file) {
+            pen_write_file(np_name, (const uint8_t *)np_buf, np_len);
+            np_dirty = 0;
+            np_win = -1; /* POISON PILL: Prevents WM from double-closing */
+            wm_close(np_win); 
+        } else {
+            if (np_prompt) np_prompt(NP_PROMPT_SAVEAS, np_name);
+        }
+    } else if (res == DLG_RES_NO) {
+        np_win = -1; /* POISON PILL */
+        wm_close(np_win);
+    }
+    /* Cancel does nothing, leaving the window safely open */
+}
+
+static void notepad_close_cb(void) {
+    if (np_dirty) {
+        /* Halt the close and ask the user */
+        wm_popup_adv("Notepad", 
+                     "Save changes to the current document?", 
+                     DLG_ICON_QUESTION, 
+                     DLG_BTN_YES_NO_CANCEL, 
+                     notepad_save_prompt_cb);
+    } else {
+        np_win = -1; /* POISON PILL */
+        /* Let WM proceed with standard close */
+    }
+}
+
+int notepad_is_dirty(void) {
+    return np_dirty;
+}
+
 /* ---------- forward declarations ---------- */
 static int  np_cell_h(void);
 static void np_num_to_str(uint32_t v, char *buf);
@@ -140,9 +178,6 @@ static int np_line_start(int line) {
     return (cur == line) ? i : -1;
 }
 
-/* ==========================================
- * THE 2^32 EXORCISM (Fixed np_line_of)
- * ========================================== */
 static int np_line_of(int off) {
     int line = 0, i = 0;
     while (i < np_len) {
@@ -152,7 +187,7 @@ static int np_line_of(int off) {
         }
         int take = np_span(i);
         if (take == 0) take = 1;
-        if (i + take >= off) return line; /* off is within this span */
+        if (i + take >= off) return line; 
         i += take; line++;
     }
     return line;
@@ -209,47 +244,54 @@ static void np_layout(np_layout_t *L, int x, int y, int w, int h, int follow) {
     L->text_h = h - NP_STRIP_H - NP_STAT_H - NP_HSCROLL_H;
     if (L->text_w < 16) L->text_w = 16;
     if (L->text_h < ch) L->text_h = ch;
+    
     L->rows = L->text_h / ch;
     if (L->rows < 1) L->rows = 1;
-
+    
     best = np_max_line_px();
     L->max_hscroll = best - (L->text_w - NP_TEXT_PAD * 2);
     if (L->max_hscroll < 0) L->max_hscroll = 0;
     if (np_hscroll > L->max_hscroll) np_hscroll = L->max_hscroll;
     if (np_hscroll < 0) np_hscroll = 0;
-
+    
     np_wrap_px = L->text_w - NP_TEXT_PAD * 2;
     if (np_wrap_px < 8) np_wrap_px = 8;
     np_wrap_on = (np_hscroll == 0);
-
+    
     L->total_lines = np_line_of(np_len) + 1;
     if (L->total_lines < L->rows) L->total_lines = L->rows;
     L->max_scroll = L->total_lines - L->rows;
     if (L->max_scroll < 0) L->max_scroll = 0;
     if (np_scroll > L->max_scroll) np_scroll = L->max_scroll;
     if (np_scroll < 0) np_scroll = 0;
-
+    
     if (follow) {
+        static int last_cur = -1;
         cl = np_line_of(np_cur);
-        if (cl < np_scroll) np_scroll = cl;
-        if (cl >= np_scroll + L->rows) np_scroll = cl - L->rows + 1;
+        if (np_cur != last_cur && np_drag_mode == 0) {
+            if (cl < np_scroll) np_scroll = cl;
+            if (cl >= np_scroll + L->rows) np_scroll = cl - L->rows + 1;
+            last_cur = np_cur;
+        }
         if (np_scroll > L->max_scroll) np_scroll = L->max_scroll;
         if (np_scroll < 0) np_scroll = 0;
     }
-
+    
     L->vs_x = x + w - NP_VSCROLL_W;
     L->vs_y = y + NP_STRIP_H;
     L->vs_h = h - NP_STRIP_H - NP_STAT_H;
     if (L->vs_h < 4) L->vs_h = 4;
+    
     L->vthumb_h = (L->vs_h * L->rows) / L->total_lines;
     if (L->vthumb_h < 16) L->vthumb_h = 16;
     if (L->vthumb_h > L->vs_h) L->vthumb_h = L->vs_h;
     L->vthumb_y = L->vs_y + ((L->max_scroll > 0) ? ((L->vs_h - L->vthumb_h) * np_scroll) / L->max_scroll : 0);
-
+    
     L->hs_x = x;
     L->hs_y = y + h - NP_STAT_H - NP_HSCROLL_H;
     L->hs_w = w - NP_VSCROLL_W;
     if (L->hs_w < 4) L->hs_w = 4;
+    
     L->hthumb_w = (L->hs_w * L->text_w) / (L->max_hscroll + L->text_w);
     if (L->hthumb_w < 16) L->hthumb_w = 16;
     if (L->hthumb_w > L->hs_w) L->hthumb_w = L->hs_w;
@@ -416,7 +458,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
     edit_dw = np_menu_width(np_edit_items, NP_EDIT_N);
     help_dw = np_menu_width(np_help_items, NP_HELP_N);
     cl = np_line_of(np_cur);
-
+    
     wm_fill_rect(x, y, w, h, FB_LIGHT_GREY);
     /* menu strip */
     wm_fill_rect(x, y, w, NP_STRIP_H, FB_LIGHT_GREY);
@@ -424,11 +466,11 @@ static void np_paint(int win, int x, int y, int w, int h) {
     np_draw_menu_title(x + fx, y + 1, fw, "File", np_menu_open == 0);
     np_draw_menu_title(x + ex, y + 1, ew, "Edit", np_menu_open == 1);
     np_draw_menu_title(x + hx, y + 1, hw, "Help", np_menu_open == 2);
-
+    
     /* text area */
     wm_fill_rect(L.text_x, L.text_y, L.text_w, L.text_h, FB_WHITE);
     draw_x = L.text_x + NP_TEXT_PAD - np_hscroll;
-
+    
     for (r = 0; r < L.rows; r++) {
         int st = np_line_start(np_scroll + r);
         int ln, row_y, cx_pix;
@@ -436,7 +478,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
         ln = np_span(st);
         row_y = L.text_y + 2 + r * ch;
         if (row_y + ch > L.text_y + L.text_h) break;
-
+        
         /* selection band */
         if (sel_s >= 0 && sel_e > st && sel_s < st + ln) {
             int a = (sel_s > st) ? (sel_s - st) : 0;
@@ -447,7 +489,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
             if (hx2 > L.text_x + L.text_w) hx2 = L.text_x + L.text_w;
             if (hx2 > hx1) wm_fill_rect(hx1, row_y, hx2 - hx1, ch, FB_BLUE);
         }
-
+        
         cx_pix = 0;
         for (c = 0; c < ln; c++) {
             char one[2];
@@ -460,7 +502,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
             cx_pix += font_char_width(np_buf[idx], f);
             if (px > L.text_x + L.text_w) break;
         }
-
+        
         /* thin caret */
         if (np_scroll + r == cl) {
             int cc = np_cur - st;
@@ -472,7 +514,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
                 wm_fill_rect(caret_x, row_y, 1, ch, FB_BLACK);
         }
     }
-
+    
     /* status bar */
     stat_y = y + h - NP_STAT_H;
     wm_fill_rect(x, stat_y, w, NP_STAT_H, FB_LIGHT_GREY);
@@ -484,13 +526,12 @@ static void np_paint(int win, int x, int y, int w, int h) {
     lit = ", Col "; while (*lit && p < 100) linebuf[p++] = *lit++;
     {
         int st = np_line_start(cl);
-        /* BULLETPROOF: Ensure st <= np_cur to prevent 2^32 underflow */
         int col = (st >= 0 && st <= np_cur) ? (np_cur - st + 1) : 1;
         np_num_to_str((uint32_t)col, numbuf);
     }
     for (q = 0; numbuf[q] && p < 100; q++) linebuf[p++] = numbuf[q];
-
-        if (np_sel_start >= 0 && np_sel_end != np_sel_start) {
+    
+    if (np_sel_start >= 0 && np_sel_end != np_sel_start) {
         int s, e;
         np_get_sel(&s, &e);
         lit = "  Sel "; while (*lit && p < 100) linebuf[p++] = *lit++;
@@ -498,24 +539,20 @@ static void np_paint(int win, int x, int y, int w, int h) {
         for (q = 0; numbuf[q] && p < 100; q++) linebuf[p++] = numbuf[q];
     }
     
-    /* ==========================================
-     * r1 POLISH: Notepad Word Count
-     * ========================================== */
     {
         int words = 0, in_word = 0, wi;
         for (wi = 0; wi < np_len; wi++) {
-            if (np_buf[wi] > ' ') { if (!in_word) { words++; in_word = 1; } } 
+            if (np_buf[wi] > ' ') { if (!in_word) { words++; in_word = 1; } }
             else { in_word = 0; }
         }
         lit = "  |  Words: "; while (*lit && p < 110) linebuf[p++] = *lit++;
         np_num_to_str((uint32_t)words, numbuf);
         for (q = 0; numbuf[q] && p < 120; q++) linebuf[p++] = numbuf[q];
     }
-
     linebuf[p] = 0;
     wm_draw_text(x + 4, stat_y + 2, linebuf, FB_BLACK);
     if (np_dirty) wm_draw_text(x + w - 12, stat_y + 2, "*", FB_RED);
-
+    
     /* vertical scrollbar */
     wm_fill_rect(L.vs_x, L.vs_y, NP_VSCROLL_W, L.vs_h, FB_DARK_GREY);
     wm_fill_rect(L.vs_x + 2, L.vthumb_y, NP_VSCROLL_W - 4, L.vthumb_h, FB_LIGHT_GREY);
@@ -523,7 +560,7 @@ static void np_paint(int win, int x, int y, int w, int h) {
     wm_fill_rect(L.vs_x + 2, L.vthumb_y, 1, L.vthumb_h, FB_WHITE);
     wm_fill_rect(L.vs_x + NP_VSCROLL_W - 3, L.vthumb_y, 1, L.vthumb_h, FB_BLACK);
     wm_fill_rect(L.vs_x + 2, L.vthumb_y + L.vthumb_h - 1, NP_VSCROLL_W - 4, 1, FB_BLACK);
-
+    
     /* horizontal scrollbar */
     wm_fill_rect(L.hs_x, L.hs_y, L.hs_w, NP_HSCROLL_H, FB_DARK_GREY);
     wm_fill_rect(L.hthumb_x, L.hs_y + 2, L.hthumb_w, NP_HSCROLL_H - 4, FB_LIGHT_GREY);
@@ -531,8 +568,9 @@ static void np_paint(int win, int x, int y, int w, int h) {
     wm_fill_rect(L.hthumb_x, L.hs_y + 2, 1, NP_HSCROLL_H - 4, FB_WHITE);
     wm_fill_rect(L.hthumb_x + L.hthumb_w - 1, L.hs_y + 2, 1, NP_HSCROLL_H - 4, FB_BLACK);
     wm_fill_rect(L.hthumb_x, L.hs_y + NP_HSCROLL_H - 3, L.hthumb_w, 1, FB_BLACK);
+    
     wm_fill_rect(L.vs_x, L.hs_y, NP_VSCROLL_W, NP_HSCROLL_H, FB_LIGHT_GREY);
-
+    
     /* dropdowns */
     if (np_menu_open == 0)
         np_draw_dropdown(x + fx, L.text_y, file_dw, np_file_items, NP_FILE_N, NP_FILE_SEP, np_menu_sel);
@@ -559,7 +597,7 @@ static void np_input(int win, int ev, int x, int y) {
     file_dw = np_menu_width(np_file_items, NP_FILE_N);
     edit_dw = np_menu_width(np_edit_items, NP_EDIT_N);
     help_dw = np_menu_width(np_help_items, NP_HELP_N);
-
+    
     if (ev == WM_EV_MOVE) {
         if (np_drag_mode == 1) {
             track = L.vs_h - L.vthumb_h;
@@ -593,10 +631,8 @@ static void np_input(int win, int ev, int x, int y) {
                 int px = x - NP_TEXT_PAD + np_hscroll;
                 new_cur = st + np_col_at_pixel(st, ln, px);
             }
-            /* Clamp to valid bounds */
             if (new_cur < 0) new_cur = 0;
             if (new_cur > np_len) new_cur = np_len;
-            
             if (new_cur != np_cur) {
                 np_cur = new_cur;
                 np_sel_end = np_cur;
@@ -616,7 +652,7 @@ static void np_input(int win, int ev, int x, int y) {
         }
         return;
     }
-
+    
     if (ev == WM_EV_UP) {
         np_drag_mode = 0;
         if (np_dragging_text) {
@@ -626,9 +662,9 @@ static void np_input(int win, int ev, int x, int y) {
         }
         return;
     }
-
+    
     if (ev != WM_EV_DOWN) return;
-
+    
     /* vertical scrollbar */
     if (x >= L.vs_x && y >= L.vs_y && y < L.vs_y + L.vs_h) {
         if (y >= L.vthumb_y && y < L.vthumb_y + L.vthumb_h) {
@@ -644,7 +680,7 @@ static void np_input(int win, int ev, int x, int y) {
         }
         return;
     }
-
+    
     /* horizontal scrollbar */
     if (y >= L.hs_y && y < L.hs_y + NP_HSCROLL_H && x < L.hs_w) {
         if (x >= L.hthumb_x && x < L.hthumb_x + L.hthumb_w) {
@@ -660,7 +696,7 @@ static void np_input(int win, int ev, int x, int y) {
         }
         return;
     }
-
+    
     /* an open dropdown owns the click */
     if (np_menu_open >= 0) {
         if (np_menu_open == 0)
@@ -669,7 +705,7 @@ static void np_input(int win, int ev, int x, int y) {
             item = np_dropdown_item_at(x, y, ex, NP_STRIP_H, edit_dw, NP_EDIT_N, NP_EDIT_SEP);
         else
             item = np_dropdown_item_at(x, y, hx, NP_STRIP_H, help_dw, NP_HELP_N, NP_HELP_SEP);
-
+            
         if (item >= 0) {
             int m = np_menu_open;
             np_menu_open = -1; np_menu_sel = -1;
@@ -685,7 +721,7 @@ static void np_input(int win, int ev, int x, int y) {
         np_menu_open = -1; np_menu_sel = -1; wm_touch(np_win);
         return;
     }
-
+    
     /* menu strip */
     if (y < NP_STRIP_H) {
         if (x >= fx && x < fx + fw)      { np_menu_open = 0; np_menu_sel = -1; wm_touch(np_win); }
@@ -693,7 +729,7 @@ static void np_input(int win, int ev, int x, int y) {
         else if (x >= hx && x < hx + hw) { np_menu_open = 2; np_menu_sel = -1; wm_touch(np_win); }
         return;
     }
-
+    
     /* text area: place caret, begin selection drag */
     if (y >= NP_STRIP_H && y < L.hs_y && x < L.vs_x) {
         int row = (y - NP_STRIP_H - 2) / ch + np_scroll;
@@ -705,11 +741,8 @@ static void np_input(int win, int ev, int x, int y) {
             int px = x - NP_TEXT_PAD + np_hscroll;
             new_cur = st + np_col_at_pixel(st, ln, px);
         }
-        
-        /* THE 2^32 EXORCISM (Bounds Clamping) */
         if (new_cur < 0) new_cur = 0;
         if (new_cur > np_len) new_cur = np_len;
-        
         np_cur = new_cur;
         np_sel_start = np_cur;
         np_sel_end = np_cur;
@@ -734,6 +767,7 @@ void notepad_launch(void) {
     if (np_win < 0) return;
     wm_set_content_handler(np_win, np_paint);
     wm_set_input_handler(np_win, np_input);
+    wm_set_close_handler(np_win, notepad_close_cb); /* WIRE THE GUARD */
     wm_set_window_cursor(np_win, MOUSE_IBEAM);
     wm_touch(np_win);
 }
@@ -742,7 +776,7 @@ void notepad_key(char kc) {
     int i, s, e;
     if (!wm_window_alive(np_win)) return;
     np_get_sel(&s, &e);
-
+    
     if (kc == 0x10) {                       /* Left */
         if (np_cur > 0) np_cur--;
         np_sel_start = -1; np_sel_end = -1;
