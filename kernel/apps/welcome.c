@@ -42,7 +42,7 @@ static void welcome_paint(int win, int x, int y, int w, int h) {
     wm_fill_rect(x, y + 59, w, 1, FB_DARK_GREY);
     wm_fill_rect(x, y + 60, w, 1, FB_WHITE);
     
-    wm_draw_text(x + 15, y + 15, "Welcome to StratOS 0.1", FB_BLUE);
+    wm_draw_text(x + 15, y + 15, "Welcome to StratOS 0.1.1", FB_BLUE);
     wm_draw_text(x + 15, y + 30, "Beyond the stratOSphere.", FB_DARK_GREY);
     wm_draw_text(x + 15, y + 45, "Select an interactive tour to begin:", FB_BLACK);
     
@@ -55,7 +55,7 @@ static void welcome_paint(int win, int x, int y, int w, int h) {
     wm_fill_rect(x + 10, notice_y + notice_h - 1, w - 20, 1, FB_WHITE);
     wm_fill_rect(x + w - 11, notice_y, 1, notice_h, FB_WHITE);
     
-    wm_draw_text(x + 18, notice_y + 8, "NOTE: This is a pre-release version.", FB_RED);
+    wm_draw_text(x + 18, notice_y + 8, "Happy New Year!", FB_RED);
     wm_draw_text(x + 18, notice_y + 20, "You're using StratOS! :-)", FB_DARK_GREY);
 }
 

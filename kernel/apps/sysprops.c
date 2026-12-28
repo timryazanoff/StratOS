@@ -1,127 +1,124 @@
-#include <graphics/wm.h>
-#include <graphics/font.h>
-#include <graphics/framebuffer.h>
-#include <hal/audio.h>
-#include <hal/storage.h>
-#include <lib/libstrat.h>
+#include <api/tapioca/tapioca.h>
+#include "sysprops.h"
 
-static int sysprops_win = -1;
+/* ==========================================
+ * SAFE EXTERN BRIDGES TO KERNEL TELEMETRY
+ * Keeps us 100% decoupled from raw kernel headers
+ * ========================================== */
+extern uint32_t pmm_get_total_pages(void);
+extern uint32_t pmm_get_free_pages(void);
+extern const char* audio_get_hw_name(void);
+extern int audio_get_hw_id(void);
+extern uint32_t pit_ticks;
 
-static void sysprops_close_cb(void) {
-    sysprops_win = -1;
+/* ==========================================
+ * INTERNAL STATE & HELPERS
+ * ========================================== */
+static strat_win_t sp_win = STRAT_WIN_INVALID;
+static int btn_ok = -1;
+
+static void sp_close_cb(void) { 
+    sp_win = STRAT_WIN_INVALID; 
+}
+
+static void sp_num_to_str(uint32_t v, char *buf) {
+    char tmp[12]; int i = 0, n = 0;
+    if (v == 0) buf[n++] = '0';
+    while (v) { tmp[i++] = (char)('0' + v % 10); v /= 10; }
+    while (i) buf[n++] = tmp[--i];
+    buf[n] = 0;
 }
 
 /* ==========================================
- * HELPER: Draw a labeled property with a fixed tab stop
+ * PAINT CALLBACK (Pure TAPIoca)
  * ========================================== */
-static void draw_prop(int x, int y, const char *label, const char *value, uint8_t label_col, uint8_t val_col) {
-    wm_draw_text(x, y, label, label_col);
-    /* Fixed 110px tab stop for perfect Win9x-style alignment */
-    wm_draw_text(x + 110, y, value, val_col); 
-}
-
-/* ==========================================
- * THE TELEMETRY DASHBOARD PAINT ROUTINE
- * ========================================== */
-static void sysprops_paint(int win, int x, int y, int w, int h) {
+static void sp_paint(int win, int x, int y, int w, int h) {
     (void)win;
-    wm_fill_rect(x, y, w, h, FB_LIGHT_GREY);
-
-    int cy = y + 12;
-    int cx = x + 16;
-    int line_h = 16;
-
-    /* --- OS Identity --- */
-    wm_draw_text(cx, cy, "System Identity", FB_BLUE);
-    cy += line_h + 2;
-    wm_fill_rect(x + 10, cy, w - 20, 1, FB_DARK_GREY);
-    wm_fill_rect(x + 10, cy + 1, w - 20, 1, FB_WHITE);
-    cy += 8;
-
-    draw_prop(cx, cy, "Operating System:", "StratOS v0.1 (Golden Master)", FB_BLACK, FB_BLACK);
-    cy += line_h;
-    draw_prop(cx, cy, "Vendor:", "Neosoft Inc.", FB_BLACK, FB_BLACK);
-    cy += line_h;
-    draw_prop(cx, cy, "Architecture:", "x86 (32-bit Protected Mode)", FB_BLACK, FB_BLACK);
-    cy += line_h + 8;
-
-    /* --- HAL Telemetry (The Magic) --- */
-    wm_draw_text(cx, cy, "Hardware Abstraction Layer (HAL)", FB_BLUE);
-    cy += line_h + 2;
-    wm_fill_rect(x + 10, cy, w - 20, 1, FB_DARK_GREY);
-    wm_fill_rect(x + 10, cy + 1, w - 20, 1, FB_WHITE);
-    cy += 8;
-
-    /* Audio Backend */
-    const char *audio_name = hal_audio_get_name();
-    if (!audio_name) audio_name = "Unknown";
-    draw_prop(cx, cy, "Audio Backend:", audio_name, FB_BLACK, FB_BLUE);
-    cy += line_h;
-
-    /* Primary Storage (HDD) */
-    const char *hdd_name = hal_storage_get_name(HAL_DEV_HDD);
-    if (!hdd_name || !hal_storage_is_active(HAL_DEV_HDD)) {
-        hdd_name = "No HDD Detected";
-    }
-    draw_prop(cx, cy, "Primary Storage:", hdd_name, FB_BLACK, FB_BLUE);
-    cy += line_h;
-
-    /* Sector Size Math */
-    char sec_buf[32];
-    uint32_t sec_size = hal_storage_get_sector_size(HAL_DEV_HDD);
-    if (sec_size > 0) {
-        int i = 0;
-        uint32_t v = sec_size;
-        char tmp[12];
-        int t = 0;
-        while(v > 0) { tmp[t++] = '0' + (v % 10); v /= 10; }
-        while(t > 0) sec_buf[i++] = tmp[--t];
-        sec_buf[i++] = ' '; sec_buf[i++] = 'b'; sec_buf[i++] = 'y'; 
-        sec_buf[i++] = 't'; sec_buf[i++] = 'e'; sec_buf[i++] = 's';
-        sec_buf[i] = 0;
-        draw_prop(cx, cy, "Sector Size:", sec_buf, FB_BLACK, FB_BLUE);
-    } else {
-        draw_prop(cx, cy, "Sector Size:", "N/A", FB_BLACK, FB_DARK_GREY);
-    }
-    cy += line_h;
-
-    /* Optical Drive (CD-ROM) */
-    const char *cd_name = hal_storage_get_name(HAL_DEV_CDROM);
-    if (cd_name && hal_storage_is_active(HAL_DEV_CDROM)) {
-        draw_prop(cx, cy, "Optical Drive:", cd_name, FB_BLACK, FB_BLUE);
-    } else {
-        draw_prop(cx, cy, "Optical Drive:", "Not Present", FB_BLACK, FB_DARK_GREY);
-    }
-    cy += line_h + 8;
-
-    /* --- Display Subsystem --- */
-    wm_draw_text(cx, cy, "Display Subsystem", FB_BLUE);
-    cy += line_h + 2;
-    wm_fill_rect(x + 10, cy, w - 20, 1, FB_DARK_GREY);
-    wm_fill_rect(x + 10, cy + 1, w - 20, 1, FB_WHITE);
-    cy += 8;
-
-    draw_prop(cx, cy, "Resolution:", "640 x 480 (VESA VBE 2.0)", FB_BLACK, FB_BLACK);
-    cy += line_h;
-    draw_prop(cx, cy, "Color Depth:", "8-bit (216 Web-Safe Palette)", FB_BLACK, FB_BLACK);
-    cy += line_h;
-    draw_prop(cx, cy, "Compositor:", "Damage-Tracked Glass Engine", FB_BLACK, FB_BLACK);
+    
+    /* Background */
+    strat_gui_fill_rect(x, y, w, h, STRAT_COLOR_LIGHT_GREY);
+    
+    /* Section 1: OS Info */
+    strat_gui_draw_text(x + 10, y + 10, "StratOS v0.2 (Build 2026)", STRAT_COLOR_BLUE);
+    strat_gui_draw_text(x + 10, y + 24, "Beyond the stratOSphere.", STRAT_COLOR_DARK_GREY);
+    strat_gui_fill_rect(x + 8, y + 38, w - 16, 1, STRAT_COLOR_DARK_GREY);
+    strat_gui_fill_rect(x + 8, y + 39, w - 16, 1, STRAT_COLOR_WHITE);
+    
+    /* Section 2: Hardware Telemetry */
+    char buf[64];
+    int ty = y + 50;
+    
+    /* CPU Speed (Approximate via PIT ticks if available, else placeholder) */
+    strat_gui_draw_text(x + 10, ty, "Processor:", STRAT_COLOR_BLACK);
+    strat_gui_draw_text(x + 90, ty, "x86 Compatible (Ring 0)", STRAT_COLOR_DARK_GREY);
+    ty += 16;
+    
+    /* RAM Stats */
+    uint32_t total_mb = (pmm_get_total_pages() * 4096) / (1024 * 1024);
+    uint32_t free_mb = (pmm_get_free_pages() * 4096) / (1024 * 1024);
+    
+    strat_gui_draw_text(x + 10, ty, "Physical Memory:", STRAT_COLOR_BLACK);
+    sp_num_to_str(total_mb, buf);
+    int len = 0; while(buf[len]) len++;
+    buf[len++] = ' '; buf[len++] = 'M'; buf[len++] = 'B'; buf[len] = 0;
+    strat_gui_draw_text(x + 110, ty, buf, STRAT_COLOR_BLACK);
+    ty += 16;
+    
+    strat_gui_draw_text(x + 10, ty, "Available Memory:", STRAT_COLOR_BLACK);
+    sp_num_to_str(free_mb, buf);
+    len = 0; while(buf[len]) len++;
+    buf[len++] = ' '; buf[len++] = 'M'; buf[len++] = 'B'; buf[len] = 0;
+    strat_gui_draw_text(x + 110, ty, buf, STRAT_COLOR_BLACK);
+    ty += 16;
+    
+    /* Audio Hardware */
+    strat_gui_draw_text(x + 10, ty, "Audio Device:", STRAT_COLOR_BLACK);
+    const char *audio_name = audio_get_hw_name();
+    strat_gui_draw_text(x + 110, ty, audio_name ? audio_name : "None", STRAT_COLOR_BLACK);
+    ty += 16;
+    
+    /* Uptime */
+    uint32_t uptime_sec = (pit_ticks * 10) / 1000;
+    uint32_t mins = uptime_sec / 60;
+    uint32_t secs = uptime_sec % 60;
+    
+    strat_gui_draw_text(x + 10, ty, "System Uptime:", STRAT_COLOR_BLACK);
+    sp_num_to_str(mins, buf);
+    len = 0; while(buf[len]) len++;
+    buf[len++] = 'm'; buf[len++] = ' '; 
+    sp_num_to_str(secs, buf + len);
+    len = 0; while(buf[len]) len++;
+    buf[len++] = 's'; buf[len] = 0;
+    strat_gui_draw_text(x + 110, ty, buf, STRAT_COLOR_BLACK);
 }
 
 /* ==========================================
- * LAUNCHER & ROUTER
+ * BUTTON HANDLER
+ * ========================================== */
+int sysprops_handle_button(int id) {
+    if (id == btn_ok) {
+        strat_gui_destroy_window(sp_win);
+        sp_win = STRAT_WIN_INVALID;
+        return 1;
+    }
+    return 0;
+}
+
+/* ==========================================
+ * PUBLIC LAUNCH API
  * ========================================== */
 void sysprops_launch(void) {
-    if (wm_window_alive(sysprops_win)) {
-        wm_focus(sysprops_win);
+    if (strat_gui_window_alive(sp_win)) {
+        strat_gui_focus_window(sp_win);
         return;
     }
-    sysprops_win = wm_create_window("System Properties", 140, 60, 340, 320);
-    wm_set_close_handler(sysprops_win, sysprops_close_cb);
-    wm_set_content_handler(sysprops_win, sysprops_paint);
-}
-
-int sysprops_handle_button(int id) {
-    (void)id;
-    return 0;
+    
+    sp_win = strat_gui_create_window("System Properties", 320, 200);
+    strat_gui_set_close_handler(sp_win, sp_close_cb);
+    strat_gui_set_content_handler(sp_win, sp_paint);
+    
+    /* Add the OK button at the bottom right */
+    btn_ok = strat_gui_add_button_anchor(sp_win, 8, 6, 60, 20, "OK", STRAT_ANCHOR_BR);
+    
+    strat_gui_refresh(sp_win);
 }

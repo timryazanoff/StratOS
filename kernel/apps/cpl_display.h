@@ -1,7 +1,6 @@
-#ifndef CPL_DISPLAY_H
-#define CPL_DISPLAY_H
+#ifndef RIGA_APP_CPL_DISPLAY_H
+#define RIGA_APP_CPL_DISPLAY_H
 
 void cpl_display_launch(void);
-int  cpl_display_handle_button(int id);
 
-#endif
+#endif /* RIGA_APP_CPL_DISPLAY_H */

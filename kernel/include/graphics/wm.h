@@ -81,8 +81,8 @@ void wm_set_selected_icon(int idx);
 void wm_touch(int win);
 void wm_repaint_all(void);
 void wm_redraw(void);
-void wm_fill_rect(int x, int y, int w, int h, uint8_t color);
-void wm_draw_text(int x, int y, const char *s, uint8_t color);
+void wm_fill_rect(int x, int y, int w, int h, uint32_t color);
+void wm_draw_text(int x, int y, const char *s, uint32_t color);
 void wm_damage_body(int win, int x, int y, int w, int h);
 void wm_damage_screen(int x, int y, int w, int h);
 

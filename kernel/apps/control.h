@@ -14,6 +14,5 @@ void    ctl_settings_load(void);
 /* main registers its idle-counter reset so unchecking SAVER behaves as before */
 void control_init(void (*idle_reset)(void));
 void control_launch(void);
-int  control_button_hit(int id);
 
 #endif /* RIGA_APP_CONTROL_H */
