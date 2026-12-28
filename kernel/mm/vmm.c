@@ -65,32 +65,57 @@ void vmm_destroy_page_directory(uint32_t *pd) {
 }
 
 /* ==========================================
- * PAGE MAPPING
+ * PAGE MAPPING (WITH HARDWARE ENFORCER)
  * ========================================== */
 int vmm_map_page(uint32_t *pd, uint32_t virt, uint32_t phys, uint32_t flags) {
     uint32_t pd_index = virt >> 22;         /* Top 10 bits */
     uint32_t pt_index = (virt >> 12) & 0x3FF; /* Middle 10 bits */
-    
+
+    /* ==========================================
+     * THE HARDWARE ENFORCER SAFETY VALVE
+     * If the virtual address is in Kernel Space (>= 3GB),
+     * we mathematically STRIP the PTE_USER bit.
+     * Ring 3 can NEVER touch kernel memory.
+     * ========================================== */
+    if (virt >= 0xC0000000) {
+        flags &= ~PTE_USER; 
+    }
+
     /* Allocate page table if not present */
     if (!(pd[pd_index] & PTE_PRESENT)) {
         uint32_t *new_pt = (uint32_t *)pmm_alloc_page();
         if (!new_pt) return -1;
-        
         for (int i = 0; i < 1024; i++) new_pt[i] = 0;
-        pd[pd_index] = (uint32_t)new_pt | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        
+        /* PDE Flags: If mapping user space, PDE must also have USER bit */
+        uint32_t pde_flags = PTE_PRESENT | PTE_WRITABLE;
+        if (virt < 0xC0000000) pde_flags |= PTE_USER; 
+        
+        pd[pd_index] = (uint32_t)new_pt | pde_flags;
+    } else if (virt < 0xC0000000 && (flags & PTE_USER)) {
+        /* Ensure existing PDE gets USER bit if we are mapping user space */
+        pd[pd_index] |= PTE_USER;
     }
-    
+
     /* Get the page table and map the page */
     uint32_t *pt = (uint32_t *)(pd[pd_index] & 0xFFFFF000);
     pt[pt_index] = (phys & 0xFFFFF000) | (flags & 0xFFF);
-    
+
     /* Invalidate TLB for this specific page */
     vmm_invalidate_page(virt);
-    
     g_vmm_stats.pages_mapped++;
     return 0;
 }
 
+/* ==========================================
+ * USER-SPACE MEMORY MAPPER
+ * Called by the REXF Loader to map Ring 3 payloads
+ * ========================================== */
+int vmm_map_user_page(uint32_t *pd, uint32_t virt, uint32_t phys) {
+    /* Force Present, Writable, and User-accessible */
+    uint32_t flags = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    return vmm_map_page(pd, virt, phys, flags);
+}
 int vmm_unmap_page(uint32_t *pd, uint32_t virt) {
     uint32_t pd_index = virt >> 22;
     uint32_t pt_index = (virt >> 12) & 0x3FF;

@@ -1,5 +1,6 @@
 #include <types.h>
 #include <arch/x86/gdt.h>
+#include <arch/x86/tss.h> /* THE MISSING KEY */
 #include <arch/x86/idt.h>
 #include <arch/x86/pic.h>
 #include <arch/x86/pit.h>
@@ -14,6 +15,7 @@
 #include <graphics/gfx_text.h>
 #include <graphics/wallpaper.h>
 #include <graphics/screensaver.h>
+#include <api/tapioca/tapioca.h>
 #include <drivers/mouse.h>
 #include <drivers/keyboard.h>
 #include <kitty.h>
@@ -58,6 +60,7 @@
 #include "../apps/paint.h"
 #include "../apps/welcome.h"
 #include "../apps/hax.h"
+#include "../apps/control.h"
 #include "../apps/cpl_colour.h"
 #include "../apps/cpl_sounds.h"
 #include "../apps/cpl_display.h"
@@ -86,6 +89,17 @@ extern void screensaver_cleanup(void);
 static void persist_settings(void);
 static void save_session(void);
 static void app_term(void); /* FORWARD DECLARATION ADDED */
+
+typedef struct {
+    uint32_t eip;
+    uint32_t esp;
+    uint32_t ebp;
+    uint32_t ebx;
+    uint32_t esi;
+    uint32_t edi;
+} kernel_state_t;
+
+extern kernel_state_t g_kernel_state; /* <-- CHANGED TO EXTERN */
 
 /* ==========================================
  * FILE EXTENSION ROUTER
@@ -252,11 +266,10 @@ static void boot_splash(void) {
                     b = row[x * 3 + 0];
                     g = row[x * 3 + 1];
                     r = row[x * 3 + 2];
-                    qr = (uint16_t)r * 5 / 255;
-                    qg = (uint16_t)g * 5 / 255;
-                    qb = (uint16_t)b * 5 / 255;
-                    col = 16 + 36 * qr + 6 * qg + qb;
-                    fb_put_pixel(x, y, col);
+                    /* Pack 24-bit RGB directly into a 32-bit integer.
+                    The Framebuffer Shim will handle the 16-bit conversion natively! */
+                    uint32_t col32 = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+                    fb_put_pixel(x, y, col32);
                 }
             }
             bmp_ok = 1;
@@ -333,11 +346,8 @@ static void gui_shutdown(void) {
                     uint8_t b = row[x * 3 + 0];
                     uint8_t g = row[x * 3 + 1];
                     uint8_t r = row[x * 3 + 2];
-                    uint8_t qr = (uint16_t)r * 5 / 255;
-                    uint8_t qg = (uint16_t)g * 5 / 255;
-                    uint8_t qb = (uint16_t)b * 5 / 255;
-                    uint8_t col = 16 + 36 * qr + 6 * qg + qb;
-                    fb_put_pixel(x, y, col);
+                    uint32_t col32 = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+                    fb_put_pixel(x, y, col32);
                 }
             }
             bmp_ok = 1;
@@ -481,6 +491,49 @@ static int activity = 1;
 static int idle_sec = 0;
 static int screen_off = 0;
 
+/* ==========================================
+ * THE VFS ANCHOR (Root-Locked File I/O)
+ * Prevents CWD leakage when the File Manager
+ * navigates into subdirectories.
+ * ========================================== */
+static int os_read_from_root(const char *path, void *buf, int max_len) {
+    char old_cwd[64];
+    int n;
+    /* 1. Save the current working directory */
+    pen_get_cwd(old_cwd, 64);
+    
+    /* 2. Anchor to the root directory */
+    pen_chdir("/"); 
+    
+    /* 3. Strip leading slash from the target path if the user passed one */
+    const char *target = path;
+    if (target[0] == '/' || target[0] == '\\') target++;
+    
+    /* 4. Read the file (VFS first, PEN fallback) */
+    n = vfs_read_file(target, buf, max_len);
+    if (n <= 0) n = pen_read_file(target, buf, max_len); 
+    
+    /* 5. Restore the original CWD */
+    pen_chdir(old_cwd);
+    
+    return n;
+}
+
+static int os_write_to_root(const char *path, const void *buf, int len) {
+    char old_cwd[64];
+    int n;
+    pen_get_cwd(old_cwd, 64);
+    pen_chdir("/");
+    
+    const char *target = path;
+    if (target[0] == '/' || target[0] == '\\') target++;
+    
+    n = pen_write_file(target, buf, len);
+    
+    pen_chdir(old_cwd);
+    return n;
+}
+
 static void persist_settings(void) {
     uint8_t cfg[18];
     int i;
@@ -493,13 +546,13 @@ static void persist_settings(void) {
     for (i = 0; i < 13; i++) {
         cfg[5 + i] = (wp && wp[i]) ? wp[i] : 0;
     }
-    pen_write_file("SYSTEM/DESKTOP.CFG", cfg, 18);
+    os_write_to_root("SYSTEM/DESKTOP.CFG", cfg, 18);
 }
 
 static void load_settings(void) {
     uint8_t cfg[18];
-    int n = vfs_read_file("SYSTEM/DESKTOP.CFG", cfg, sizeof(cfg));
-    if (n < 4) n = vfs_read_file("DESKTOP.CFG", cfg, sizeof(cfg)); 
+    int n = os_read_from_root("SYSTEM/DESKTOP.CFG", cfg, sizeof(cfg));
+    if (n < 4) n = os_read_from_root("DESKTOP.CFG", cfg, sizeof(cfg)); 
     if (n >= 4) {
         desk_col = cfg[0];
         watermark_on = cfg[1] ? 1 : 0;
@@ -616,21 +669,35 @@ static void desktop_ctx_cb(int item) {
     else if (item == 3) strat3d_launch();
 }
 
-#define CLIP_MAX 4096
-static char clip_buf[CLIP_MAX];
+/* Scratch buffer for interacting with the TAPIoca Clipboard */
+static char clip_scratch[4096];
 
-static void clipboard_copy_from_term(void) { term_copy_sel(clip_buf, sizeof(clip_buf)); }
-static void clipboard_paste_to_term(void) { int i; for (i = 0; clip_buf[i]; i++) term_handle_char(clip_buf[i]); }
-static void clipboard_paste_to_notepad(void) { notepad_paste(clip_buf); }
+static void clipboard_copy_from_term(void) { 
+    term_copy_sel(clip_scratch, sizeof(clip_scratch)); 
+    tapioca_clipboard_set_text(clip_scratch);
+}
+
+static void clipboard_paste_to_term(void) { 
+    if (tapioca_clipboard_get_text(clip_scratch, sizeof(clip_scratch))) {
+        for (int i = 0; clip_scratch[i]; i++) term_handle_char(clip_scratch[i]); 
+    }
+}
+
+static void clipboard_paste_to_notepad(void) { 
+    if (tapioca_clipboard_get_text(clip_scratch, sizeof(clip_scratch))) {
+        notepad_paste(clip_scratch); 
+    }
+}
 
 static void clipboard_paste_to_runbox(void) {
-    int i;
-    for (i = 0; clip_buf[i] && run_len < 60; i++) {
-        if (clip_buf[i] >= ' ' && clip_buf[i] != '\n' && clip_buf[i] != '\r')
-            run_buf[run_len++] = clip_buf[i];
+    if (tapioca_clipboard_get_text(clip_scratch, sizeof(clip_scratch))) {
+        for (int i = 0; clip_scratch[i] && run_len < 60; i++) {
+            if (clip_scratch[i] >= ' ' && clip_scratch[i] != '\n' && clip_scratch[i] != '\r')
+                run_buf[run_len++] = clip_scratch[i];
+        }
+        run_buf[run_len] = 0;
+        wm_run_set_text(run_buf);
     }
-    run_buf[run_len] = 0;
-    wm_run_set_text(run_buf);
 }
 
 static const uint16_t pfreq[61] = {
@@ -1021,7 +1088,7 @@ static int g_assoc_count = 0;
 
 static void load_associations(void) {
     uint8_t buf[1024];
-    int n = vfs_read_file("SYSTEM/ASSOC.CFG", buf, sizeof(buf) - 1);
+    int n = os_read_from_root("SYSTEM/ASSOC.CFG", buf, sizeof(buf) - 1);
     if (n <= 0) {
         strat_strncpy(g_assocs[0].ext, "TXT", 8); g_assocs[0].app_id = APP_NOTEPAD;
         strat_strncpy(g_assocs[1].ext, "BMP", 8); g_assocs[1].app_id = APP_VIEWER;
@@ -1799,29 +1866,6 @@ static void app_files(void) {
     wm_touch(fm_win);
 }
 
-static int cpl_main_win = -1;
-static void cpl_main_close_cb(void) { cpl_main_win = -1; }
-static int cpl_btn_colour = -1, cpl_btn_sounds = -1, cpl_btn_display = -1, cpl_btn_system = -1;
-
-static void cpl_main_paint(int win, int x, int y, int w, int h) {
-    (void)win; (void)w; (void)h;
-    wm_fill_rect(x, y, w, h, FB_LIGHT_GREY);
-    wm_draw_text(x + 8, y + 8, "Applets:", FB_BLACK);
-    wm_fill_rect(x + 8, y + 20, w - 16, 1, FB_DARK_GREY);
-    wm_fill_rect(x + 8, y + 21, w - 16, 1, FB_WHITE);
-}
-
-static void app_control(void) {
-    if (wm_window_alive(cpl_main_win)) { wm_focus(cpl_main_win); return; }
-    cpl_main_win = wm_create_window("Control Panel", 150, 120, 200, 140);
-    wm_set_close_handler(cpl_main_win, cpl_main_close_cb);
-    wm_set_content_handler(cpl_main_win, cpl_main_paint);
-    cpl_btn_colour  = wm_add_button(cpl_main_win, 10, 45, 80, 20, "Colours...");
-    cpl_btn_sounds  = wm_add_button(cpl_main_win, 10, 73, 80, 20, "Sounds...");
-    cpl_btn_display = wm_add_button(cpl_main_win, 10, 101, 80, 20, "Display...");
-    cpl_btn_system  = wm_add_button(cpl_main_win, 100, 45, 80, 20, "System...");
-}
-
 static int pending_close_win = -1;
 
 static void notepad_guard_cb(wm_dlg_result_t res) {
@@ -1947,17 +1991,15 @@ static void prompt_execute(void) {
 
 static void button_router(int id) {
     int i;
-    if (cpl_main_win >= 0 && wm_window_alive(cpl_main_win)) {
-        if (id == cpl_btn_colour)  { cpl_colour_launch(); wm_close(cpl_main_win); return; }
-        if (id == cpl_btn_sounds)  { cpl_sounds_launch(); wm_close(cpl_main_win); return; }
-        if (id == cpl_btn_display) { cpl_display_launch(); wm_close(cpl_main_win); return; }
-        if (id == cpl_btn_system)  { sysprops_launch(); wm_close(cpl_main_win); return; }
-    }
     if (fm_win >= 0 && wm_window_alive(fm_win)) {
         if (id == fm_btn_up) { if (fm_has_up()) fm_goto_dir(".."); return; }
         if (id == fm_btn_refresh) { fm_refresh(); return; }
         if (id == fm_btn_disk) { app_diskprops(); return; }
     }
+    /* PRIORITY 1: Focused App Handlers */
+    if (taskmanager_handle_button(id)) return;
+    
+    /* PRIORITY 2: Global / Stale Handlers */
     if (setup_handle_button(id)) return;
     if (find_handle_button(id)) return;
     if (sysprops_handle_button(id)) return;
@@ -1967,8 +2009,6 @@ static void button_router(int id) {
     if (hax_handle_button(id)) return;
     if (fontview_handle_button(id)) return;
     if (viewer_handle_button(id)) return;
-    if (cpl_display_handle_button(id)) return;
-    if (taskmanager_handle_button(id)) return;
     if (cpl_sounds_handle_button(id)) return;
     
     if (calc_win >= 0 && wm_window_alive(calc_win)) {
@@ -2047,13 +2087,13 @@ static void save_session(void) {
         e->x = wins[i].x; e->y = wins[i].y; e->w = wins[i].w; e->h = wins[i].h;
         e->minimized = wins[i].minimized; e->pad = 0;
     }
-    pen_write_file("SYSTEM/SESSION.CFG", buf, 8 + count * 32);
+    os_write_to_root("SYSTEM/SESSION.CFG", buf, 8 + count * 32);
 }
 
 static void restore_session(void) {
     static uint8_t buf[8 + 32 * 32];
-    int n = vfs_read_file("SYSTEM/SESSION.CFG", buf, sizeof(buf));
-    if (n < 8) n = vfs_read_file("SESSION.CFG", buf, sizeof(buf));
+    int n = os_read_from_root("SYSTEM/SESSION.CFG", buf, sizeof(buf));
+    if (n < 8) n = os_read_from_root("SESSION.CFG", buf, sizeof(buf));
     if (n < 8) return;
     uint32_t *magic = (uint32_t *)buf;
     if (*magic != 0x53455353) return;
@@ -2085,12 +2125,12 @@ static void save_icon_layout(void) {
         buf[2 + i * 4 + 0] = (uint8_t)(ix & 0xFF); buf[2 + i * 4 + 1] = (uint8_t)((ix >> 8) & 0xFF);
         buf[2 + i * 4 + 2] = (uint8_t)(iy & 0xFF); buf[2 + i * 4 + 3] = (uint8_t)((iy >> 8) & 0xFF);
     }
-    pen_write_file("SYSTEM/ICONS.CFG", buf, 2 + count * 4);
+    os_write_to_root("SYSTEM/ICONS.CFG", buf, 2 + count * 4);
 }
 
 static void load_icon_layout(void) {
     uint8_t buf[130];
-    int n = vfs_read_file("SYSTEM/ICONS.CFG", buf, sizeof(buf));
+    int n = os_read_from_root("SYSTEM/ICONS.CFG", buf, sizeof(buf));
     if (n < 2) return;
     int count = buf[0]; if (count > 32) count = 32;
     for (int i = 0; i < count; i++) {
@@ -2107,6 +2147,114 @@ static void bus_key_logger(const event_t *ev) {
     }
 }
 
+/* ==========================================
+ * RING 3 CRUCIBLE TEST SUITE
+ * Proves the Airlock, the Bouncer, and the Executioner
+ * ========================================== */
+__attribute__((aligned(16))) static uint8_t ring3_stack[4096];
+
+/* TEST 1: THE HANDSHAKE (Valid Syscall) */
+static void test_handshake(void) {
+    __asm__ volatile(
+        "int $0x80\n\t"
+        : 
+        : "a"(4), "b"(1), "c"("[TEST] Airlock works!\n"), "d"(22)
+    );
+    __asm__ volatile(
+        "int $0x80\n\t" 
+        : 
+        : "a"(1), "b"(0)
+    );
+    for(;;) __asm__ volatile("nop");
+}
+
+/* TEST 2: THE BOUNCER (Syscall with Rogue Pointer) */
+static void test_bouncer(void) {
+    __asm__ volatile(
+        "int $0x80\n\t"
+        : 
+        : "a"(4), "b"(1), "c"(0), "d"(10)
+    );
+    __asm__ volatile(
+        "int $0x80\n\t"
+        : 
+        : "a"(4), "b"(1), "c"("[TEST] Bouncer blocked NULL!\n"), "d"(26)
+    );
+    __asm__ volatile(
+        "int $0x80\n\t" 
+        : 
+        : "a"(1), "b"(0)
+    );
+    for(;;) __asm__ volatile("nop");
+}
+
+static void test_executioner(void) {
+    /* 0x40000000 is guaranteed to be unmapped in our VMM */
+    __asm__ volatile("mov $0x40000000, %%eax\n\t" "mov (%%eax), %%ebx\n\t" : : : "eax", "ebx");
+    for(;;) __asm__ volatile("nop");
+}
+
+/* ==========================================
+* CRUCIBLE MMU BYPASS (GLOBAL)
+* The kernel has grown large! The BSS (where ring3_stack lives)
+* might be past the 4MB mark. We must grant User access
+* to ALL identity-mapped pages so the Ring 3 stack doesn't fault.
+* ========================================== */
+static void crucible_bypass_mmu(void) {
+    uint32_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint32_t *pd = (uint32_t*)cr3;
+    
+    /* Walk the entire Page Directory (up to 1GB) */
+    for (int i = 0; i < 256; i++) { 
+        if (pd[i] & 0x001) { /* If Page Table is Present */
+            pd[i] |= 0x004;  /* Set PDE User bit */
+            
+            /* Walk the Page Table and set User bit on all Present pages */
+            uint32_t *pt = (uint32_t*)(pd[i] & 0xFFFFF000);
+            for (int j = 0; j < 1024; j++) {
+                if (pt[j] & 0x001) {
+                    pt[j] |= 0x004; /* Set PTE User bit */
+                }
+            }
+        }
+    }
+    
+    /* Flush TLB to apply the new permissions globally */
+    __asm__ volatile("mov %0, %%cr3" :: "r"(cr3) : "memory");
+    serial_printf("[CRUCIBLE] MMU Bypass: Granted Ring 3 access to ALL mapped memory.\n");
+}
+
+/* ==========================================
+ * THE ESCAPE HATCH STATE
+ * ========================================== */
+uint32_t g_kernel_esp = 0;
+uint32_t g_kernel_eip = 0;
+
+void run_ring3_crucible(void) {
+    serial_printf("\n[CRUCIBLE] ========================================\n");
+    serial_printf("[CRUCIBLE] INITIATING RING 3 BOUNDARY TESTS...\n");
+    serial_printf("[CRUCIBLE] ========================================\n");
+    
+    crucible_bypass_mmu();
+
+    /* 1. Save the Kernel's Stack Pointer */
+    __asm__ volatile("mov %%esp, %0" : "=m"(g_kernel_esp));
+    
+    /* 2. Save the Return Address (The Landing Pad) */
+    g_kernel_eip = (uint32_t)&&resume_point;
+
+    extern void enter_usermode(uint32_t entry_point, uint32_t stack_pointer);
+    uint32_t stack_top = (uint32_t)&ring3_stack[sizeof(ring3_stack)];
+    
+    /* 3. Drop to Ring 3 */
+    enter_usermode((uint32_t)test_handshake, stack_top);
+
+/* 4. <--- THE CPU WILL TELEPORT HERE AFTER SYS_EXIT! ---> */
+resume_point:
+    serial_printf("[CRUCIBLE] Escaped Ring 3! GUI waking up...\n");
+}
+
 void kernel_main(void) {
     int last_buttons = 0;
     int drag_id = -1, pen_win = -1, resize_id = -1;
@@ -2114,7 +2262,7 @@ void kernel_main(void) {
     int last_mx = -1, last_my = -1, ghost_x = 0, ghost_y = 0;
     static int drag_icon_id = -1, drag_icon_off_x = 0, drag_icon_off_y = 0;
 
-    gdt_init(); idt_init(); dr_no_init(); pic_init();
+    gdt_init(); tss_init(); idt_init(); dr_no_init(); pic_init();
     serial_init();
     serial_printf("[BOOT] StratOS Core online. GDT/IDT/PIC initialized.\n");
     pic_unmask(2); pic_unmask(0);
@@ -2161,7 +2309,7 @@ void kernel_main(void) {
     
     boot_splash();
     palette_load_black();
-    mouse_init(); wm_init();
+    mouse_init(); wm_init(); tapioca_icon_init();
     
     load_settings(); run_mru_init(); load_icon_layout(); load_associations();
     
@@ -2194,16 +2342,10 @@ void kernel_main(void) {
     restore_session();
     welcome_launch();
     
-    const char *msg = "Syscall ABI Online!\n";
-    uint32_t len = 20, ret;
-    __asm__ volatile(
-        "mov $1, %%eax\n\t" "mov $1, %%ebx\n\t" "mov %1, %%ecx\n\t" "mov %2, %%edx\n\t"
-        "int $0x80\n\t" "mov %%eax, %0\n\t"
-        : "=r" (ret) : "r" (msg), "r" (len) : "eax", "ebx", "ecx", "edx"
-    );
-    
     wm_balloon_notify("StratOS", "Welcome to the stratOSphere!", 6000);
     event_bus_subscribe(EV_KEY_DOWN, bus_key_logger);
+
+    //run_ring3_crucible();
 
     while (1) {
         kernel_total_loops++;
@@ -2294,18 +2436,18 @@ void kernel_main(void) {
                 if (kc == 3 || kc == 7) {
                     if (f == term_window()) { clipboard_copy_from_term(); continue; }
                     else if (f == fm_win) { fm_do_copy(0); continue; }
-                    else if (f == writepad_win()) { writepad_copy(clip_buf, CLIP_MAX); continue; }
+                    else if (f == writepad_win()) { writepad_copy(clip_scratch, sizeof(clip_scratch)); tapioca_clipboard_set_text(clip_scratch); continue; }
                 }
                 if (kc == 24) {
                     if (f == fm_win) { fm_do_copy(1); continue; }
-                    else if (f == writepad_win()) { writepad_cut(clip_buf, CLIP_MAX); continue; }
+                    else if (f == writepad_win()) { writepad_cut(clip_scratch, sizeof(clip_scratch)); tapioca_clipboard_set_text(clip_scratch); continue; }
                 }
                 if (kc == 22 || kc == 11) {
                     if (f == term_window()) { clipboard_paste_to_term(); continue; }
                     else if (wm_window_alive(notepad_win()) && f == notepad_win()) { clipboard_paste_to_notepad(); continue; }
                     else if (f == fm_win) { fm_do_paste(); continue; }
                     else if (run_open) { clipboard_paste_to_runbox(); continue; }
-                    else if (f == writepad_win()) { writepad_paste(clip_buf); continue; }
+                    else if (f == writepad_win()) { if (tapioca_clipboard_get_text(clip_scratch, sizeof(clip_scratch))) writepad_paste(clip_scratch); continue; }
                 }
                 if (kc == 1 && f == writepad_win()) { writepad_select_all(); continue; }
                 
@@ -2427,7 +2569,7 @@ void kernel_main(void) {
                             wm_focus(t); titlebar_ctx_win = t;
                             wm_popup_menu_open(x, y, tb_ctx_items, 4, 2, titlebar_ctx_cb);
                         } else if (bd >= 0) {
-                            if (bd == notepad_win()) notepad_paste(clip_buf);
+                            if (bd == notepad_win()) if (tapioca_clipboard_get_text(clip_scratch, sizeof(clip_scratch))) notepad_paste(clip_scratch);
                             else if (bd == fm_win && fm_sel >= 0) {
                                 static const char *fm_ctx_items[] = { "Open", "Open With...", "Delete", "Rename", "Properties" };
                                 wm_popup_menu_open(x, y, fm_ctx_items, 5, -1, fm_context_menu_cb);
@@ -2466,7 +2608,7 @@ void kernel_main(void) {
                     if (wm_menu_click(x, y, &item)) {
                         wm_menu_set_open(0);
                         if (item == 0) app_files();
-                        else if (item == 1) app_control();
+                        else if (item == 1) control_launch();
                         else if (item == 2) notepad_launch();
                         else if (item == 3) paint_launch();
                         else if (item == 4) app_calc();

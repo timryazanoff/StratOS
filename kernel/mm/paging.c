@@ -4,6 +4,11 @@
 #include <graphics/gfx_text.h>
 #include <graphics/framebuffer.h>
 
+#define PTE_PRESENT  0x001
+#define PTE_WRITABLE 0x002 /* ADDED: Resolves undeclared identifier */
+#define PTE_USER     0x004 /* ADDED: Resolves undeclared identifier */
+#define PTE_SWAPPED  0x200 /* Bit 9: OS-defined flag for Swapped Pages */
+
 static uint32_t page_directory[PAGE_DIR_SIZE] __attribute__((aligned(4096)));
 static uint32_t page_tables[IDENTITY_MAP_TABLES][PAGE_TABLE_SIZE] __attribute__((aligned(4096)));
 static uint32_t dynamic_tables[DYNAMIC_MAP_TABLES][PAGE_TABLE_SIZE] __attribute__((aligned(4096)));
@@ -133,10 +138,6 @@ void paging_unmap_page(uint32_t virtual_addr)
 /* ==========================================
  * SWAP ENGINE PAGE FAULT HANDLER
  * ========================================== */
-#define PTE_PRESENT  0x001
-#define PTE_WRITABLE 0x002 /* ADDED: Resolves undeclared identifier */
-#define PTE_USER     0x004 /* ADDED: Resolves undeclared identifier */
-#define PTE_SWAPPED  0x200 /* Bit 9: OS-defined flag for Swapped Pages */
 
 /* Call this from your ISR 14 Page Fault Handler */
 int swap_handle_page_fault(uint32_t cr2) {

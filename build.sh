@@ -32,8 +32,9 @@ HDD_KERNEL_MAX_SEC=8192
 HDD_KERNEL_MAX_BYTES=$((HDD_KERNEL_MAX_SEC * 512))
 HDD_SIZE_MB=68
 HDD_TOTAL_SEC=$((HDD_SIZE_MB * 2048))
+
 # Subtract 8192 sectors (4MB) from the FAT32 partition to reserve it for Raw Swap
-HDD_PART_SEC=$((HDD_TOTAL_SEC - HDD_PART_BASE - 8192)) 
+HDD_PART_SEC=$((HDD_TOTAL_SEC - HDD_PART_BASE - 8192))
 HDD_PART_OFFSET=$((HDD_PART_BASE * 512))
 
 mkdir -p "$BUILD/boot" "$BUILD/boot/cdrom" "$BUILD/kernel"
@@ -49,6 +50,7 @@ $CC $CFLAGS -c boot/cdrom/s15_main.c -o "$BUILD/boot/cdrom/s15_main.o"
     -o "$BUILD/boot/cdrom/stage15.elf" \
     "$BUILD/boot/cdrom/stage15_asm.o" "$BUILD/boot/cdrom/s15_main.o"
 "$OBJCOPY" -O binary "$BUILD/boot/cdrom/stage15.elf" "$BUILD/boot/cdrom/stage15.bin"
+
 "$NASM" boot/mbr.asm -f bin -o "$BUILD/boot/mbr.bin"
 "$NASM" boot/vbr.asm -f bin -o "$BUILD/boot/vbr.bin"
 
@@ -63,6 +65,7 @@ echo "[2/6] Assembling kernel assembly objects..."
 "$NASM" kernel/arch/x86/isr_stubs.asm -f elf32 -o "$BUILD/kernel/isr_stubs.o"
 "$NASM" kernel/arch/x86/irq_stubs.asm -f elf32 -o "$BUILD/kernel/irq_stubs.o"
 "$NASM" kernel/arch/x86/syscall_entry.asm -f elf32 -o "$BUILD/kernel/syscall_entry.o"
+"$NASM" kernel/arch/x86/usermode.asm -f elf32 -o "$BUILD/kernel/usermode.o"
 "$NASM" kernel/arch/x86/kbd_entry.asm -f elf32 -o "$BUILD/kernel/kbd_entry.o"
 "$NASM" kernel/arch/x86/mouse_entry.asm -f elf32 -o "$BUILD/kernel/mouse_entry.o"
 
@@ -130,6 +133,7 @@ $CC $CFLAGS -c kernel/apps/encyclopedia.c -o "$BUILD/kernel/encyclopedia.o"
 $CC $CFLAGS -c kernel/apps/bezdemo.c -o "$BUILD/kernel/bezdemo.o"
 $CC $CFLAGS -c kernel/apps/calendar.c -o "$BUILD/kernel/calendar.o"
 $CC $CFLAGS -c kernel/apps/sysprops.c -o "$BUILD/kernel/sysprops.o"
+$CC $CFLAGS -c kernel/apps/control.c -o "$BUILD/kernel/control.o"
 $CC $CFLAGS -c kernel/apps/clock.c -o "$BUILD/kernel/clock.o"
 $CC $CFLAGS -c kernel/apps/find.c -o "$BUILD/kernel/find.o"
 $CC $CFLAGS -c kernel/arch/x86/gdt.c -o "$BUILD/kernel/gdt.o"
@@ -152,6 +156,13 @@ $CC $CFLAGS -c kernel/hal/storage.c -o "$BUILD/kernel/storage.o"
 $CC $CFLAGS -c kernel/hal/input.c -o "$BUILD/kernel/input.o"
 $CC $CFLAGS -c kernel/lib/libstrat.c -o "$BUILD/kernel/libstrat.o"
 $CC $CFLAGS -c kernel/lib/png.c -o "$BUILD/kernel/png.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_gui.c -o "$BUILD/kernel/tapioca_gui.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_icon.c -o "$BUILD/kernel/tapioca_icon.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_time.c -o "$BUILD/kernel/tapioca_time.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_audio.c -o "$BUILD/kernel/tapioca_audio.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_fs.c -o "$BUILD/kernel/tapioca_fs.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_config.c -o "$BUILD/kernel/tapioca_config.o"
+$CC $CFLAGS -c kernel/api/tapioca/tapioca_clipboard.c -o "$BUILD/kernel/tapioca_clipboard.o"
 $CC $CFLAGS -c kernel/core/main.c -o "$BUILD/kernel/main.o"
 
 echo "[4/6] Linking kernel..."
@@ -161,8 +172,16 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/libstrat.o" \
     "$BUILD/kernel/png.o" \
     "$BUILD/kernel/main.o" \
+    "$BUILD/kernel/tapioca_gui.o" \
+    "$BUILD/kernel/tapioca_audio.o" \
+    "$BUILD/kernel/tapioca_time.o" \
+    "$BUILD/kernel/tapioca_fs.o" \
+    "$BUILD/kernel/tapioca_icon.o" \
+    "$BUILD/kernel/tapioca_config.o" \
+    "$BUILD/kernel/tapioca_clipboard.o" \
     "$BUILD/kernel/kitty.o" \
     "$BUILD/kernel/syscall_entry.o" \
+    "$BUILD/kernel/usermode.o" \
     "$BUILD/kernel/syscall.o" \
     "$BUILD/kernel/vga.o" \
     "$BUILD/kernel/framebuffer.o" \
@@ -230,6 +249,7 @@ echo "[4/6] Linking kernel..."
     "$BUILD/kernel/bezdemo.o" \
     "$BUILD/kernel/calendar.o" \
     "$BUILD/kernel/sysprops.o" \
+    "$BUILD/kernel/control.o" \
     "$BUILD/kernel/clock.o" \
     "$BUILD/kernel/find.o" \
     "$BUILD/kernel/gdt.o" \
@@ -254,7 +274,6 @@ echo "[4/6] Linking kernel..."
 
 echo "[5/6] Creating flat kernel binary & verifying size..."
 "$OBJCOPY" -O binary "$BUILD/kernel/kernel.elf" "$BUILD/kernel/kernel.bin"
-
 kernel_size=$(wc -c < "$BUILD/kernel/kernel.bin" | tr -d '[:space:]')
 echo "    kernel.bin is $kernel_size bytes (cap $HDD_KERNEL_MAX_BYTES)"
 

@@ -4,6 +4,7 @@
 #include <core/fault.h>
 
 extern const uint32_t fault_stub_table[32];   /* fault_entry.asm */
+extern int swap_handle_page_fault(uint32_t cr2);
 
 /* ---------- Port I/O ---------- */
 static uint8_t inb(uint16_t port)
@@ -109,6 +110,19 @@ void fault_handler_c(const uint32_t *f)
 
     if (vec == 14) {
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        
+        /* Attempt Swap-In before throwing the BSOD */
+        if (swap_handle_page_fault(cr2)) {
+            in_fault = 0;
+            return; /* Resume execution */
+        }
+
+        /* Ring 3 Triage */
+        if (err & 0x4) {
+            ser_str("\n[SEGFAULT] Ring 3 process killed.\n");
+            /* TODO: Kill task instead of halting */
+            for (;;) __asm__ volatile("hlt");
+        }
     }
 
     /* Serial epitaph FIRST: it survives even a broken screen */
